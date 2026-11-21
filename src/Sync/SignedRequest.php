@@ -15,6 +15,11 @@ use Scanfully\Main;
  * the scopes of the site's connection, checked against the public keys
  * Scanfully publishes. Neither side keeps a shared secret: the plugin needs
  * no token of its own to tell Scanfully's requests from anyone else's.
+ *
+ * The keys are cached for KEYS_TTL and fetched again before that for a key
+ * id the cache does not have, at most once per REFETCH_WAIT whatever is
+ * sent, so a key Scanfully stops publishing is dropped within the hour and
+ * a new one is found within minutes.
  */
 class SignedRequest {
 
@@ -27,6 +32,15 @@ class SignedRequest {
 	 * Transient caching the public keys, by key id, as PEM.
 	 */
 	private const KEYS_TRANSIENT = 'scanfully_plugin_keys';
+
+	/**
+	 * Seconds the cached keys are trusted before the next signed request
+	 * fetches them again: a key Scanfully stops publishing (a rotation, a
+	 * key taken out of use) is no longer trusted after this. Each fetch is
+	 * still bound by the refetch marker, so no request can make the plugin
+	 * fetch more often than once per REFETCH_WAIT.
+	 */
+	public const KEYS_TTL = HOUR_IN_SECONDS;
 
 	/**
 	 * Prefix of the rows of the options table that burn the jti of a signed
@@ -240,7 +254,7 @@ class SignedRequest {
 
 	/**
 	 * The public key with the id, as PEM, from the cached key set, or from a
-	 * fresh one when the cache does not have it.
+	 * fresh one when the cache does not have it or has expired (KEYS_TTL).
 	 *
 	 * @param string $kid The key id.
 	 *
@@ -268,7 +282,7 @@ class SignedRequest {
 			return null;
 		}
 		delete_transient( self::FETCH_FAILED_TRANSIENT );
-		set_transient( self::KEYS_TRANSIENT, $keys, DAY_IN_SECONDS );
+		set_transient( self::KEYS_TRANSIENT, $keys, self::KEYS_TTL );
 		self::$key_unknown = ! isset( $keys[ $kid ] );
 
 		return $keys[ $kid ] ?? null;

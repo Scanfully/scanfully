@@ -28,6 +28,14 @@ final class SignedRequestTest extends TestCase {
 	private static $key;
 
 	/**
+	 * The next signing key, which a rotation publishes: a resource on PHP 7,
+	 * an object on PHP 8.
+	 *
+	 * @var mixed
+	 */
+	private static $next_key;
+
+	/**
 	 * The published key set.
 	 *
 	 * @var string
@@ -35,11 +43,32 @@ final class SignedRequestTest extends TestCase {
 	private static string $jwks;
 
 	/**
+	 * The key set after a rotation: the next key only.
+	 *
+	 * @var string
+	 */
+	private static string $rotated_jwks;
+
+	/**
+	 * The key set the keys endpoint answers.
+	 *
+	 * @var string
+	 */
+	private string $published = '';
+
+	/**
 	 * In-memory transients.
 	 *
 	 * @var array<string, mixed>
 	 */
 	private array $transients = [];
+
+	/**
+	 * The expiration each transient was last set with.
+	 *
+	 * @var array<string, int>
+	 */
+	private array $expirations = [];
 
 	/**
 	 * The options table, for the burned jti.
@@ -70,6 +99,27 @@ final class SignedRequestTest extends TestCase {
 				'private_key_type' => OPENSSL_KEYTYPE_RSA,
 			]
 		);
+		self::$next_key     = openssl_pkey_new(
+			[
+				'private_key_bits' => 2048,
+				'private_key_type' => OPENSSL_KEYTYPE_RSA,
+			]
+		);
+		$next               = openssl_pkey_get_details( self::$next_key );
+		self::$rotated_jwks = (string) json_encode(
+			[
+				'keys' => [
+					[
+						'kty' => 'RSA',
+						'use' => 'sig',
+						'alg' => 'RS256',
+						'kid' => 'key-2',
+						'n'   => self::b64url( $next['rsa']['n'] ),
+						'e'   => self::b64url( $next['rsa']['e'] ),
+					],
+				],
+			]
+		);
 		$details    = openssl_pkey_get_details( self::$key );
 		self::$jwks = (string) json_encode(
 			[
@@ -91,12 +141,14 @@ final class SignedRequestTest extends TestCase {
 		parent::setUp();
 		$this->db        = new FakeWpdb();
 		$GLOBALS['wpdb'] = $this->db;
+		$this->published = self::$jwks;
 		Functions\when( 'wp_parse_url' )->alias( 'parse_url' );
 		Functions\when( 'get_transient' )->alias( fn( string $key ) => $this->transients[ $key ] ?? false );
 		Functions\when( 'delete_transient' )->justReturn( true );
 		Functions\when( 'set_transient' )->alias(
-			function ( string $key, $value ) {
-				$this->transients[ $key ] = $value;
+			function ( string $key, $value, int $expiration = 0 ) {
+				$this->transients[ $key ]  = $value;
+				$this->expirations[ $key ] = $expiration;
 				return true;
 			}
 		);
@@ -105,7 +157,7 @@ final class SignedRequestTest extends TestCase {
 			function ( string $url ) {
 				$this->assertSame( self::ISSUER . SignedRequest::KEYS_PATH, $url );
 				++$this->fetches;
-				return [ 'body' => self::$jwks ];
+				return [ 'body' => $this->published ];
 			}
 		);
 		Functions\when( 'wp_remote_retrieve_response_code' )->alias( fn() => $this->keys_status );
@@ -126,8 +178,9 @@ final class SignedRequestTest extends TestCase {
 	 *
 	 * @param array<string, mixed> $claims Claims to change.
 	 * @param string               $kid    The key id.
+	 * @param mixed                $key    The key to sign with; the first key when null.
 	 */
-	private function signed( array $claims = [], string $kid = 'key-1' ): string {
+	private function signed( array $claims = [], string $kid = 'key-1', $key = null ): string {
 		$now     = time();
 		$header  = self::b64url(
 			(string) json_encode(
@@ -155,7 +208,7 @@ final class SignedRequestTest extends TestCase {
 				)
 			)
 		);
-		openssl_sign( $header . '.' . $payload, $signature, self::$key, OPENSSL_ALGO_SHA256 );
+		openssl_sign( $header . '.' . $payload, $signature, $key ?? self::$key, OPENSSL_ALGO_SHA256 );
 
 		return $header . '.' . $payload . '.' . self::b64url( $signature );
 	}
@@ -300,6 +353,49 @@ final class SignedRequestTest extends TestCase {
 		$this->assertArrayHasKey( $live, $this->db->rows );
 		$this->assertArrayHasKey( 'scanfully_other_option', $this->db->rows, 'only burns are removed' );
 		$this->assertCount( 3, $this->db->rows );
+	}
+
+	public function test_the_key_set_is_cached_for_an_hour(): void {
+		$this->assertTrue( $this->verify( $this->signed() ) );
+
+		$this->assertSame( HOUR_IN_SECONDS, SignedRequest::KEYS_TTL );
+		$this->assertSame( SignedRequest::KEYS_TTL, $this->expirations['scanfully_plugin_keys'] ?? null );
+	}
+
+	public function test_a_key_scanfully_stopped_publishing_is_trusted_no_longer_than_the_cache(): void {
+		$this->assertTrue( $this->verify( $this->signed() ) );
+		$this->published = self::$rotated_jwks;
+
+		$this->assertTrue( $this->verify( $this->signed() ), 'the cached key, within the hour' );
+		$this->assertSame( 1, $this->fetches );
+
+		// The hour has passed: the next request fetches the set again.
+		unset( $this->transients['scanfully_plugin_keys'], $this->transients['scanfully_plugin_keys_refetched'] );
+		$this->assertFalse( $this->verify( $this->signed() ), 'the key that is gone' );
+		$this->assertTrue( $this->verify( $this->signed( [], 'key-2', self::$next_key ) ), 'the new key' );
+		$this->assertSame( 2, $this->fetches );
+	}
+
+	public function test_a_new_key_replaces_the_cached_set_at_once(): void {
+		$this->assertTrue( $this->verify( $this->signed() ) );
+		$this->published = self::$rotated_jwks;
+		unset( $this->transients['scanfully_plugin_keys_refetched'] );
+
+		$this->assertTrue( $this->verify( $this->signed( [], 'key-2', self::$next_key ) ), 'an unknown kid fetches the set' );
+		$this->assertFalse( $this->verify( $this->signed() ), 'the set fetched no longer holds the old key' );
+		$this->assertSame( 2, $this->fetches );
+	}
+
+	public function test_an_expired_cache_still_fetches_at_most_once_per_few_minutes(): void {
+		$this->keys_status = 503;
+		$this->assertFalse( $this->verify( $this->signed() ) );
+		unset( $this->transients['scanfully_plugin_keys'] );
+		for ( $i = 0; $i < 10; $i++ ) {
+			$this->assertFalse( $this->verify( $this->signed( [], 'forged-' . $i ) ) );
+			$this->assertFalse( $this->verify( $this->signed() ) );
+		}
+
+		$this->assertSame( 1, $this->fetches );
 	}
 
 	public function test_the_key_set_becomes_pem_keys(): void {
