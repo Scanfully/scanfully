@@ -19,8 +19,9 @@ use Scanfully\Cron\Controller;
 final class CleanupTest extends TestCase {
 
 	/**
-	 * Revoke requests uninstall sent, as [ url, args ] pairs. They are caught
-	 * before they leave the test environment.
+	 * Revoke requests uninstall sent (to the connect route and the OAuth
+	 * server), as [ url, args ] pairs. They are caught before they leave the
+	 * test environment.
 	 *
 	 * @var array<int, array{string, array<string, mixed>}>
 	 */
@@ -55,7 +56,8 @@ final class CleanupTest extends TestCase {
 	 * @return false|array<string, mixed>
 	 */
 	public function catch_revoke_request( $response, array $args, string $url ) {
-		if ( false !== $response || false === strpos( $url, '/connect/revoke' ) ) {
+		$oauth = false !== strpos( $url, '/oauth/revoke' );
+		if ( false !== $response || ( false === strpos( $url, '/connect/revoke' ) && ! $oauth ) ) {
 			return $response;
 		}
 
@@ -65,8 +67,8 @@ final class CleanupTest extends TestCase {
 			'headers'  => [],
 			'body'     => '',
 			'response' => [
-				'code'    => 204,
-				'message' => 'No Content',
+				'code'    => $oauth ? 200 : 204,
+				'message' => $oauth ? 'OK' : 'No Content',
 			],
 			'cookies'  => [],
 		];

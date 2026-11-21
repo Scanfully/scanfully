@@ -34,7 +34,9 @@ use Scanfully\Options\Controller as OptionsController;
  * away from it) and leaves its capabilities out of its site data. The site's
  * admin decides: keep the connection (the same site at a new address) or
  * reconnect the copy as a site of its own; reconnecting or disconnecting a
- * copy revokes nothing. Regular monitoring otherwise goes on, under the
+ * copy revokes nothing, and deactivating or deleting the plugin on a copy
+ * tells Scanfully nothing (uninstall.php repeats this check without the
+ * plugin's classes). Regular monitoring otherwise goes on, under the
  * original site's id, until the access token expires.
  */
 class Address {

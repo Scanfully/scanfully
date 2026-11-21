@@ -3,10 +3,10 @@
  * Uninstall cleanup.
  *
  * Runs when the plugin is deleted from the Plugins screen. Revokes the site's
- * API tokens (and on a multisite network the network connection's), then
- * removes everything the plugin stored: options and transients (including the API tokens and the
- * WooCheckout probe secret), Scanfully's Action Scheduler jobs and the
- * WooCheckout probe user.
+ * API tokens (and on a multisite network the network connection's), unless
+ * this is a copy of the site, then removes everything the plugin stored:
+ * options and transients (including the API tokens and the WooCheckout probe
+ * secret), Scanfully's Action Scheduler jobs and the WooCheckout probe user.
  *
  * The plugin itself is not loaded during uninstall, so this file only uses
  * WordPress functions and literal names instead of the plugin's classes.
@@ -35,51 +35,145 @@ function scanfully_uninstall_site(): void {
  * copy of them stops working too. Mirrors Connect\Controller::revoke_tokens():
  * best effort with a short timeout, and never blocks the uninstall.
  *
+ * A copy of the site (a staging copy, a restored backup) revokes nothing: its
+ * tokens are the original site's, whose connection keeps working. As
+ * Connect\Address::moved(), the address the site was connected from is
+ * compared with the home option.
+ *
  * @return void
  */
 function scanfully_uninstall_revoke_tokens(): void {
+	if ( scanfully_uninstall_moved( (string) get_option( 'scanfully_connect_address', '' ), (string) get_option( 'home', '' ) ) ) {
+		return;
+	}
 	scanfully_uninstall_revoke(
 		(string) get_option( 'scanfully_connect_site_id', '' ),
-		(string) get_option( 'scanfully_connect_access_token', '' )
+		(string) get_option( 'scanfully_connect_access_token', '' ),
+		(string) get_option( 'scanfully_connect_refresh_token', '' )
 	);
+}
+
+/**
+ * Whether a connection's site runs at another address than the one it was
+ * connected from, as Connect\Address::moved() decides it without the plugin's
+ * classes: the stored SHA-256 of the address (before 2.0 the address itself,
+ * already normalized) against that of the home option, in the same form. No
+ * stored address (a connection from before addresses were stored) is the
+ * site itself.
+ *
+ * @param string $stored The connection's stored address.
+ * @param string $home   The home option as stored.
+ *
+ * @return bool
+ */
+function scanfully_uninstall_moved( string $stored, string $home ): bool {
+	if ( '' === $stored ) {
+		return false;
+	}
+	$stored_hash = 1 === preg_match( '/^[0-9a-f]{64}$/D', $stored ) ? $stored : hash( 'sha256', $stored );
+
+	return ! hash_equals( $stored_hash, hash( 'sha256', scanfully_uninstall_normalize_address( $home ) ) );
+}
+
+/**
+ * An address in the form the plugin stores (Connect\Address::normalize()):
+ * host, port when there is one, and path, lowercased, without the scheme and
+ * without a trailing slash.
+ *
+ * @param string $url The address.
+ *
+ * @return string The normalized address, or '' when it has no host.
+ */
+function scanfully_uninstall_normalize_address( string $url ): string {
+	$parts = wp_parse_url( trim( $url ) );
+	if ( ! is_array( $parts ) || ! isset( $parts['host'] ) || '' === $parts['host'] ) {
+		return '';
+	}
+	$port = isset( $parts['port'] ) ? ':' . (int) $parts['port'] : '';
+	$path = isset( $parts['path'] ) ? rtrim( $parts['path'], '/' ) : '';
+
+	return strtolower( $parts['host'] . $port . $path );
 }
 
 /**
  * Ask the API to revoke a connection's tokens: a site's own, or a network's.
  *
- * @param string $site_id      The connection's Scanfully site id.
- * @param string $access_token Its access token.
+ * The API refuses an access token that expired, while the refresh token
+ * would keep working there: when the revoke is not confirmed, the refresh
+ * token is revoked at the OAuth server instead (RFC 7009), which ends the
+ * connection too. The tokens are deleted afterwards whatever the outcome.
+ *
+ * @param string $site_id       The connection's Scanfully site id.
+ * @param string $access_token  Its access token.
+ * @param string $refresh_token Its refresh token.
  *
  * @return void
  */
-function scanfully_uninstall_revoke( string $site_id, string $access_token ): void {
-	if ( '' === $site_id || '' === $access_token ) {
-		return;
-	}
-
+function scanfully_uninstall_revoke( string $site_id, string $access_token, string $refresh_token ): void {
 	$api_url = (string) apply_filters( 'scanfully_api_url', 'https://api.scanfully.com/v1' );
 
-	// Say the plugin was deleted, and by whom, so the site's owner learns why
-	// it stopped reporting.
+	if ( '' !== $site_id && '' !== $access_token ) {
+		// Say the plugin was deleted, and by whom, so the site's owner learns
+		// why it stopped reporting.
+		$resp = wp_remote_post(
+			$api_url . '/sites/' . rawurlencode( $site_id ) . '/connect/revoke',
+			[
+				'headers'     => [
+					'Authorization' => sprintf( 'Bearer %s', $access_token ),
+					'Content-Type'  => 'application/json',
+				],
+				'body'        => wp_json_encode(
+					[
+						'reason' => 'uninstalled',
+						'by'     => scanfully_uninstall_user_name(),
+					]
+				),
+				'timeout'     => 5,
+				'blocking'    => true,
+				'httpversion' => '1.0',
+				'sslverify'   => (bool) apply_filters( 'scanfully_sslverify', true ),
+			]
+		);
+		$code = (int) wp_remote_retrieve_response_code( $resp );
+		if ( $code >= 200 && $code < 300 ) {
+			return;
+		}
+	}
+
+	if ( '' === $refresh_token ) {
+		return;
+	}
+	// The same request the plugin's OAuth class sends to revoke a token.
 	wp_remote_post(
-		$api_url . '/sites/' . rawurlencode( $site_id ) . '/connect/revoke',
+		scanfully_uninstall_oauth_url( $api_url ) . '/oauth/revoke',
 		[
-			'headers'     => [
-				'Authorization' => sprintf( 'Bearer %s', $access_token ),
-				'Content-Type'  => 'application/json',
+			'headers'     => [ 'Content-Type' => 'application/x-www-form-urlencoded' ],
+			'body'        => [
+				'token'           => $refresh_token,
+				'token_type_hint' => 'refresh_token',
+				'client_id'       => 'wordpress-plugin',
 			],
-			'body'        => wp_json_encode(
-				[
-					'reason' => 'uninstalled',
-					'by'     => scanfully_uninstall_user_name(),
-				]
-			),
 			'timeout'     => 5,
 			'blocking'    => true,
 			'httpversion' => '1.0',
 			'sslverify'   => (bool) apply_filters( 'scanfully_sslverify', true ),
 		]
 	);
+}
+
+/**
+ * The address of Scanfully's OAuth server, as Main::get_oauth_url(): the
+ * origin of the API address.
+ *
+ * @param string $api_url The API address.
+ *
+ * @return string
+ */
+function scanfully_uninstall_oauth_url( string $api_url ): string {
+	$parts  = wp_parse_url( $api_url );
+	$origin = ( $parts['scheme'] ?? 'https' ) . '://' . ( $parts['host'] ?? '' ) . ( isset( $parts['port'] ) ? ':' . $parts['port'] : '' );
+
+	return (string) apply_filters( 'scanfully_oauth_url', $origin );
 }
 
 /**
@@ -225,22 +319,37 @@ function scanfully_uninstall_mu_plugin(): void {
 	}
 }
 
+/**
+ * Remove the network connection (Network Admin › Settings › Scanfully), kept
+ * in the network's options: revoked, then removed with its options. A copy
+ * of the whole network revokes nothing: as Connect\Network::moved(), the
+ * network's stored address is compared with the main site's home option.
+ *
+ * @return void
+ */
+function scanfully_uninstall_network_connection(): void {
+	global $wpdb;
+
+	if ( ! scanfully_uninstall_moved( (string) get_site_option( 'scanfully_connect_address', '' ), (string) get_blog_option( get_main_site_id(), 'home', '' ) ) ) {
+		scanfully_uninstall_revoke(
+			(string) get_site_option( 'scanfully_connect_site_id', '' ),
+			(string) get_site_option( 'scanfully_connect_access_token', '' ),
+			(string) get_site_option( 'scanfully_connect_refresh_token', '' )
+		);
+	}
+
+	$names = $wpdb->get_col( // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- Uninstall, once.
+		$wpdb->prepare( "SELECT meta_key FROM {$wpdb->sitemeta} WHERE site_id = %d AND meta_key LIKE %s", get_current_network_id(), $wpdb->esc_like( 'scanfully_connect_' ) . '%' )
+	);
+	foreach ( $names as $name ) {
+		delete_site_option( (string) $name );
+	}
+}
+
 scanfully_uninstall_mu_plugin();
 
 if ( is_multisite() ) {
-	// the network connection (Network Admin › Settings › Scanfully), kept in
-	// the network's options: revoked, then removed with its options.
-	scanfully_uninstall_revoke(
-		(string) get_site_option( 'scanfully_connect_site_id', '' ),
-		(string) get_site_option( 'scanfully_connect_access_token', '' )
-	);
-	global $wpdb;
-	$scanfully_network_options = $wpdb->get_col( // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- Uninstall, once.
-		$wpdb->prepare( "SELECT meta_key FROM {$wpdb->sitemeta} WHERE site_id = %d AND meta_key LIKE %s", get_current_network_id(), $wpdb->esc_like( 'scanfully_connect_' ) . '%' )
-	);
-	foreach ( $scanfully_network_options as $scanfully_option ) {
-		delete_site_option( (string) $scanfully_option );
-	}
+	scanfully_uninstall_network_connection();
 
 	foreach ( get_sites(
 		[
