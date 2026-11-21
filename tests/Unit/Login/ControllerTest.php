@@ -38,6 +38,22 @@ final class ControllerTest extends LoginTestCase {
 		return Controller::attempt( $token, $method, $https, $now );
 	}
 
+	/**
+	 * The links counted against the limit, over every minute's row.
+	 *
+	 * @return int
+	 */
+	private function counted(): int {
+		$count = 0;
+		foreach ( $this->db->rows as $name => $value ) {
+			if ( 0 === strpos( $name, Attempts::PREFIX ) ) {
+				$count += (int) $value;
+			}
+		}
+
+		return $count;
+	}
+
 	public function test_a_valid_link_signs_the_administrator_in(): void {
 		$result = $this->open( $this->signed() );
 
@@ -291,7 +307,7 @@ final class ControllerTest extends LoginTestCase {
 			array_column( Log::recent(), 'reason' ),
 			'thirty links that are not Scanfully\'s write eleven log lines'
 		);
-		$this->assertArrayNotHasKey( Attempts::TRANSIENT, $this->transients, 'none counted against the limit' );
+		$this->assertSame( 0, $this->counted(), 'none counted against the limit' );
 		$this->assertSame( '', $this->open( $this->signed(), self::NOW + 1 )['reason'], 'a real link still gets in' );
 		$this->assertSame( Controller::REASON_MALFORMED, $this->open( 'x', self::NOW + 2 )['reason'], 'junk beyond the log limit is still refused for its reason' );
 		$this->assertCount( Attempts::LIMIT + 1, Log::recent(), 'without a line' );
@@ -300,19 +316,21 @@ final class ControllerTest extends LoginTestCase {
 		$this->assertCount( Attempts::LIMIT + 2, Log::recent(), 'the next minute logs afresh' );
 	}
 
-	public function test_beyond_ten_links_a_minute_nothing_past_the_address_is_checked(): void {
+	public function test_beyond_ten_links_a_minute_no_burn_list_is_touched(): void {
 		for ( $i = 0; $i < Attempts::LIMIT; $i++ ) {
 			$this->assertSame( '', $this->open( $this->signed(), self::NOW + 1 )['reason'] );
 		}
 		$burned = $this->db->rows[ Burns::OPTION ];
 
 		$this->assertSame( Controller::REASON_RATE_LIMITED, $this->open( $this->signed(), self::NOW + 2 )['reason'] );
-		$this->assertSame( Controller::REASON_RATE_LIMITED, $this->open( $this->signed( [ 'sub' => 'manage' ] ), self::NOW + 3 )['reason'], 'no claim past the address is read' );
+		$this->assertSame( Controller::REASON_RATE_LIMITED, $this->open( $this->signed(), self::NOW + 3 )['reason'], 'nor a second one' );
+		$this->assertSame( Controller::REASON_PURPOSE, $this->open( $this->signed( [ 'sub' => 'manage' ] ), self::NOW + 3 )['reason'], 'another purpose is refused for its own reason' );
 		$this->assertSame( Controller::REASON_MALFORMED, $this->open( 'junk', self::NOW + 4 )['reason'], 'junk is refused for its own reason' );
 		$this->assertSame( Controller::REASON_AUDIENCE, $this->open( $this->signed( [ 'aud' => 'another-site' ] ), self::NOW + 5 )['reason'], 'another site\'s link is refused for its own reason' );
 
 		$this->assertSame( $burned, $this->db->rows[ Burns::OPTION ], 'no burn list touched' );
-		$this->assertSame( [ Controller::REASON_RATE_LIMITED, Controller::REASON_MALFORMED, Controller::REASON_AUDIENCE ], array_column( Log::recent(), 'reason' ), 'a burst is logged once' );
+		$this->assertSame( [ Controller::REASON_RATE_LIMITED, Controller::REASON_PURPOSE, Controller::REASON_MALFORMED, Controller::REASON_AUDIENCE ], array_column( Log::recent(), 'reason' ), 'a burst is logged once' );
+		$this->assertSame( Attempts::LIMIT + 1, $this->counted(), 'a burst writes no count beyond the first refused link' );
 
 		$this->assertSame(
 			'',
@@ -329,13 +347,47 @@ final class ControllerTest extends LoginTestCase {
 		);
 	}
 
+	public function test_old_links_replayed_never_count_against_the_limit(): void {
+		// Links Scanfully signed for this site at this address, opened long
+		// ago and caught in a log: replayed, they are refused as expired and
+		// leave the limit to the real links.
+		$old = [];
+		for ( $i = 0; $i < 3; $i++ ) {
+			$old[] = $this->signed(
+				[
+					'iat' => self::NOW - 3600 - $i,
+					'exp' => self::NOW - 3540 - $i,
+				]
+			);
+		}
+		for ( $i = 0; $i < 30; $i++ ) {
+			$this->assertSame( Controller::REASON_EXPIRED, $this->open( $old[ $i % 3 ], self::NOW + 1 )['reason'] );
+		}
+		foreach ( [ [ 'iat' => self::NOW + 600 ], [ 'exp' => self::NOW + 600 ], [ 'via' => 'email' ] ] as $wrong ) {
+			for ( $i = 0; $i < 5; $i++ ) {
+				$this->open( $this->signed( $wrong ), self::NOW + 1 );
+			}
+		}
+
+		$this->assertSame( 0, $this->counted(), 'none counted against the limit' );
+		$this->assertArrayNotHasKey( Burns::OPTION, $this->db->rows, 'none burned' );
+		$this->assertSame(
+			array_merge( array_fill( 0, Attempts::LIMIT, Controller::REASON_EXPIRED ), [ Controller::REASON_UNSIGNED_BURST ] ),
+			array_column( Log::recent(), 'reason' ),
+			'and the log is bounded as for junk'
+		);
+		for ( $i = 0; $i < Attempts::LIMIT; $i++ ) {
+			$this->assertSame( '', $this->open( $this->signed(), self::NOW + 2 )['reason'], 'every real link of the minute gets in' );
+		}
+	}
+
 	public function test_links_signed_for_another_site_or_address_never_count_against_the_limit(): void {
 		// A customer with a login-enabled site of their own mints links for
 		// it and sends them here: signed by Scanfully, but not for this site.
 		for ( $i = 0; $i < 30; $i++ ) {
 			$this->assertSame( Controller::REASON_AUDIENCE, $this->open( $this->signed( [ 'aud' => 'e5e5e5e5-5555-4555-8555-555555555555' ] ), self::NOW + 1 )['reason'] );
 		}
-		$this->assertArrayNotHasKey( Attempts::TRANSIENT, $this->transients, 'none counted against the limit' );
+		$this->assertSame( 0, $this->counted(), 'none counted against the limit' );
 		$this->assertArrayNotHasKey( Burns::OPTION, $this->db->rows, 'none burned' );
 		$this->assertSame(
 			array_merge( array_fill( 0, Attempts::LIMIT, Controller::REASON_AUDIENCE ), [ Controller::REASON_UNSIGNED_BURST ] ),
@@ -356,7 +408,7 @@ final class ControllerTest extends LoginTestCase {
 		}
 		$this->options['home'] = 'https://scanfully.com';
 		$this->assertSame( '', $this->open( $this->signed(), self::NOW + 4 )['reason'], 'another issuer, another address and a copy count nothing either' );
-		$this->assertSame( 2, $this->transients[ Attempts::TRANSIENT ][1] ?? null, 'only the two real links were counted' );
+		$this->assertSame( 2, $this->counted(), 'only the two real links were counted' );
 	}
 
 	public function test_the_key_set_is_fetched_at_most_once_per_few_minutes_whatever_is_sent(): void {
@@ -365,7 +417,7 @@ final class ControllerTest extends LoginTestCase {
 		}
 
 		$this->assertSame( 1, $this->fetches );
-		$this->assertArrayNotHasKey( Attempts::TRANSIENT, $this->transients );
+		$this->assertSame( 0, $this->counted() );
 	}
 
 	public function test_a_head_from_a_link_previewer_does_not_count_against_the_limit(): void {
@@ -373,7 +425,7 @@ final class ControllerTest extends LoginTestCase {
 			$this->assertSame( Controller::REASON_METHOD, $this->open( $this->signed(), self::NOW, 'HEAD' )['reason'] );
 		}
 
-		$this->assertArrayNotHasKey( Attempts::TRANSIENT, $this->transients, 'no attempt counted' );
+		$this->assertSame( 0, $this->counted(), 'no attempt counted' );
 		$this->assertSame( [], Log::recent(), 'and nothing logged' );
 		$this->assertSame( '', $this->open( $this->signed() )['reason'], 'the GET that follows still gets in' );
 	}

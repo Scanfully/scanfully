@@ -40,19 +40,21 @@ use Scanfully\Sync\SignedRequest;
  * 7. host is this site's address now (Connect\Address::current(), the form
  *    Connect\Address::normalize() gives), so a link Scanfully sent to
  *    another address (a domain changed in Scanfully) is worthless here;
- * 8. fewer than LIMIT links that passed 7 were opened on the site this
- *    minute (beyond it, nothing below runs and a burst is logged once). A
- *    link refused at 2 to 7 is not Scanfully's, cannot be told to be, or is
- *    not meant for this site at this address (a token minted for another
- *    site is signed too): it never counts against this limit, so nobody
- *    can keep this site's real links out, and it has a counter of its own
- *    that only limits the log, LIMIT lines a minute and one for a burst
- *    beyond them. Checks 2 to 7 read the request, the key set and a few
- *    options, and touch no burn list;
- * 9. sub is login, so no other signed request works here;
- * 10. exp has not passed, with SKEW seconds of clock skew, iat is not in
- *     the future, and the token lives no longer than LIFETIME seconds;
- * 11. the claims a login needs are there: jti, uid, wp_user, name and via;
+ * 8. sub is login, so no other signed request works here;
+ * 9. exp has not passed, with SKEW seconds of clock skew, iat is not in
+ *    the future, and the token lives no longer than LIFETIME seconds;
+ * 10. the claims a login needs are there: jti, uid, wp_user, name and via;
+ * 11. fewer than LIMIT links that passed 10 were opened on the site this
+ *     minute (beyond it, nothing below runs and a burst is logged once). A
+ *     link refused at 2 to 10 is not Scanfully's, cannot be told to be, is
+ *     not meant for this site at this address (a token minted for another
+ *     site is signed too), or is no valid sign-in link now (another
+ *     purpose, or an old link replayed after its minute): it never counts
+ *     against this limit, so nobody can keep this site's real links out,
+ *     and it has a counter of its own that only limits the log, LIMIT
+ *     lines a minute and one for a burst beyond them. Checks 2 to 10 read
+ *     the request, the key set and a few options, and touch neither the
+ *     limit's counter nor the burn list;
  * 12. the jti was not seen before: it is burned now, on first sight, so a
  *     token refused below cannot be tried again either;
  * 13. the plugin's own copy of the grant holds wordpress:login;
@@ -161,9 +163,11 @@ final class Controller {
 
 	/**
 	 * The reasons of a link refused before the rate limit: not Scanfully's,
-	 * not meant for this site at this address, or on a multisite network,
-	 * where no link signs anyone in. They count only against the log's own
-	 * limit, never against the rate limit.
+	 * not meant for this site at this address, on a multisite network,
+	 * where no link signs anyone in, or no valid sign-in link now (another
+	 * purpose, expired, not yet valid, living too long, claims missing).
+	 * They count only against the log's own limit, never against the rate
+	 * limit.
 	 */
 	private const UNCOUNTED_REASONS = [
 		self::REASON_NOT_HTTPS,
@@ -175,6 +179,11 @@ final class Controller {
 		self::REASON_SITE_MOVED,
 		self::REASON_ADDRESS,
 		self::REASON_MONITORING_ONLY,
+		self::REASON_PURPOSE,
+		self::REASON_EXPIRED,
+		self::REASON_NOT_YET_VALID,
+		self::REASON_LIFETIME,
+		self::REASON_CLAIMS,
 	];
 
 	/**
@@ -272,9 +281,9 @@ final class Controller {
 	 * Log a refusal, within the limits: a HEAD or POST (a link previewer) is
 	 * not logged; a burst of signed links beyond the limit logs once, at its
 	 * first refused link; links refused before the rate limit (not
-	 * Scanfully's, or not meant for this site at this address) log LIMIT
-	 * lines a minute, then one line for the rest of the burst. No request
-	 * writes the log beyond that.
+	 * Scanfully's, not meant for this site at this address, or no valid
+	 * sign-in link now) log LIMIT lines a minute, then one line for the rest
+	 * of the burst. No request writes the log beyond that.
 	 *
 	 * @param string $reason The reason.
 	 * @param int    $now    The time.
@@ -292,7 +301,7 @@ final class Controller {
 			return;
 		}
 		if ( in_array( $reason, self::UNCOUNTED_REASONS, true ) ) {
-			$unsigned = Attempts::take( $now, Attempts::UNSIGNED_TRANSIENT );
+			$unsigned = Attempts::take_unsigned( $now );
 			if ( $unsigned <= Attempts::LIMIT ) {
 				Log::refused( $reason, $now );
 			} elseif ( Attempts::LIMIT + 1 === $unsigned ) {
@@ -351,13 +360,6 @@ final class Controller {
 		if ( ! self::names_this_address( $claims['host'] ?? null ) ) {
 			return self::REASON_ADDRESS;
 		}
-		// Only a link Scanfully signed for this site at this address counts
-		// against the limit; beyond it nothing below runs (no further claim
-		// read, no burn list touched).
-		self::$attempt = Attempts::take( $now );
-		if ( self::$attempt > Attempts::LIMIT ) {
-			return self::REASON_RATE_LIMITED;
-		}
 		if ( ( $claims['sub'] ?? '' ) !== self::SUB ) {
 			return self::REASON_PURPOSE;
 		}
@@ -369,6 +371,13 @@ final class Controller {
 		$token_login = self::login_claims( $claims );
 		if ( null === $token_login ) {
 			return self::REASON_CLAIMS;
+		}
+		// Only a valid sign-in link Scanfully signed for this site at this
+		// address counts against the limit (an old one replayed does not);
+		// beyond it nothing below runs (no burn list touched).
+		self::$attempt = Attempts::take( $now );
+		if ( self::$attempt > Attempts::LIMIT ) {
+			return self::REASON_RATE_LIMITED;
 		}
 
 		$burn = Burns::burn( $token_login['jti'], $token_login['exp'], $now );

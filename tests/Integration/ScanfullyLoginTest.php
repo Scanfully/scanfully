@@ -16,6 +16,7 @@ use PHPUnit\Framework\TestCase;
 use Scanfully\Connect\Address;
 use Scanfully\Events\Controller as Events;
 use Scanfully\Health\Capabilities;
+use Scanfully\Login\Attempts;
 use Scanfully\Login\Burns;
 use Scanfully\Login\Controller;
 use Scanfully\Login\Log;
@@ -77,8 +78,20 @@ final class ScanfullyLoginTest extends TestCase {
 
 		delete_option( Burns::OPTION );
 		delete_option( Log::OPTION );
-		delete_transient( 'scanfully_login_attempts' );
+		self::delete_attempts();
 		delete_transient( 'scanfully_login_unsigned' );
+	}
+
+	/**
+	 * Remove the rows of the sign-in link limit.
+	 *
+	 * @return void
+	 */
+	private static function delete_attempts(): void {
+		global $wpdb;
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery -- The test removes the raw rows.
+		$wpdb->query( $wpdb->prepare( "DELETE FROM {$wpdb->options} WHERE option_name LIKE %s", $wpdb->esc_like( Attempts::PREFIX ) . '%' ) );
 	}
 
 	protected function tearDown(): void {
@@ -93,7 +106,7 @@ final class ScanfullyLoginTest extends TestCase {
 			delete_transient( 'scanfully_plugin_keys' );
 			delete_option( Burns::OPTION );
 			delete_option( Log::OPTION );
-			delete_transient( 'scanfully_login_attempts' );
+			self::delete_attempts();
 			delete_transient( 'scanfully_login_unsigned' );
 			as_unschedule_all_actions( Events::ACTION_SEND_EVENT, [], 'scanfully' );
 		}
@@ -189,6 +202,19 @@ final class ScanfullyLoginTest extends TestCase {
 		$this->assertIsArray( $row );
 		$this->assertContains( $row['autoload'], [ 'no', 'off' ] );
 		$this->assertCount( 1, json_decode( $row['option_value'], true ) );
+	}
+
+	public function test_the_limit_counts_in_one_row_a_minute_that_is_not_autoloaded(): void {
+		$now = time();
+		Controller::attempt( $this->token( $this->make_user( 'administrator' ) ), 'GET', true, $now );
+		Controller::attempt( $this->token( 987654 ), 'GET', true, $now );
+
+		global $wpdb;
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery -- The test reads the raw row.
+		$row = $wpdb->get_row( $wpdb->prepare( "SELECT option_value, autoload FROM {$wpdb->options} WHERE option_name = %s", Attempts::PREFIX . (int) floor( $now / MINUTE_IN_SECONDS ) ), ARRAY_A );
+		$this->assertIsArray( $row );
+		$this->assertContains( $row['autoload'], [ 'no', 'off' ] );
+		$this->assertSame( '2', (string) $row['option_value'] );
 	}
 
 	public function test_a_signed_request_is_burned_in_a_row_of_its_own_that_is_not_autoloaded(): void {
