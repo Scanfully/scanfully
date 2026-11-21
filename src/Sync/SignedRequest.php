@@ -11,10 +11,15 @@ use Scanfully\Main;
 
 /**
  * Checks a request Scanfully signed for this site: a short JWT (RS256) that
- * names Scanfully (iss), this site (aud), the action (sub) and the scopes of
- * the site's connection, checked against the public keys Scanfully publishes.
- * Neither side keeps a shared secret: the plugin needs no token of its own to
- * tell Scanfully's requests from anyone else's.
+ * names Scanfully (iss), this site and no other (aud), the action (sub) and
+ * the scopes of the site's connection, checked against the public keys
+ * Scanfully publishes. Neither side keeps a shared secret: the plugin needs
+ * no token of its own to tell Scanfully's requests from anyone else's.
+ *
+ * The keys are cached for KEYS_TTL and fetched again before that for a key
+ * id the cache does not have, at most once per REFETCH_WAIT whatever is
+ * sent, so a key Scanfully stops publishing is dropped within the hour and
+ * a new one is found within minutes.
  */
 class SignedRequest {
 
@@ -27,6 +32,22 @@ class SignedRequest {
 	 * Transient caching the public keys, by key id, as PEM.
 	 */
 	private const KEYS_TRANSIENT = 'scanfully_plugin_keys';
+
+	/**
+	 * Seconds the cached keys are trusted before the next signed request
+	 * fetches them again: a key Scanfully stops publishing (a rotation, a
+	 * key taken out of use) is no longer trusted after this. Each fetch is
+	 * still bound by the refetch marker, so no request can make the plugin
+	 * fetch more often than once per REFETCH_WAIT.
+	 */
+	public const KEYS_TTL = HOUR_IN_SECONDS;
+
+	/**
+	 * Prefix of the rows of the options table that burn the jti of a signed
+	 * request: one row per request, named after the SHA-256 of its jti and
+	 * holding the last second the request could pass the expiry check.
+	 */
+	public const BURN_PREFIX = 'scanfully_jti_';
 
 	/**
 	 * Transient set when the keys are fetched for a key id the cache does
@@ -101,11 +122,9 @@ class SignedRequest {
 			return false;
 		}
 
-		$audience = $claims['aud'] ?? null;
-		$audience = is_string( $audience ) ? [ $audience ] : ( is_array( $audience ) ? $audience : [] );
-		$scopes   = isset( $claims['scope'] ) && is_string( $claims['scope'] ) ? explode( ' ', $claims['scope'] ) : [];
+		$scopes = isset( $claims['scope'] ) && is_string( $claims['scope'] ) ? explode( ' ', $claims['scope'] ) : [];
 		if ( ( $claims['iss'] ?? '' ) !== Main::get_oauth_url()
-			|| ! in_array( $site_id, $audience, true )
+			|| ! self::names_only( $claims['aud'] ?? null, $site_id )
 			|| ( $claims['sub'] ?? '' ) !== $action
 			|| ! in_array( $scope, $scopes, true )
 			|| ! isset( $claims['exp'] ) || ! is_numeric( $claims['exp'] ) || (int) $claims['exp'] < $now - self::LEEWAY
@@ -115,11 +134,61 @@ class SignedRequest {
 		}
 
 		// each request once: a copy of it, seen in a log, does nothing.
-		$seen = 'scanfully_jti_' . md5( $claims['jti'] );
-		if ( false !== get_transient( $seen ) ) {
+		return self::burn( $claims['jti'], (int) $claims['exp'] + self::LEEWAY, $now );
+	}
+
+	/**
+	 * Whether an audience names this site and nothing else: the site id as a
+	 * string, or a list holding only it (not an object). Scanfully signs
+	 * every token for one site; a token that names more than one is taken by
+	 * none of them.
+	 *
+	 * @param mixed  $audience The aud claim.
+	 * @param string $site_id  The site's Scanfully id.
+	 *
+	 * @return bool
+	 */
+	public static function names_only( $audience, string $site_id ): bool {
+		if ( '' === $site_id ) {
 			return false;
 		}
-		set_transient( $seen, 1, max( 60, (int) $claims['exp'] - $now + self::LEEWAY ) );
+		if ( is_string( $audience ) ) {
+			return $audience === $site_id;
+		}
+
+		return [ $site_id ] === $audience;
+	}
+
+	/**
+	 * Burn a signed request's jti on first sight. One INSERT IGNORE of a row
+	 * named after the jti's hash, past the options cache, decides: of two
+	 * requests with the same jti at the same moment only one inserts the
+	 * row, so only one passes, and a row is never forgotten by an object
+	 * cache while its request could still pass. A new burn removes the rows
+	 * whose requests can no longer pass the expiry check.
+	 *
+	 * @param string $jti   The jti.
+	 * @param int    $until The last second the request passes the expiry check.
+	 * @param int    $now   The time.
+	 *
+	 * @return bool Whether the jti was not seen before and is burned now.
+	 */
+	private static function burn( string $jti, int $until, int $now ): bool {
+		global $wpdb;
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery -- An atomic first write must bypass the options cache.
+		$inserted = $wpdb->query(
+			$wpdb->prepare(
+				"INSERT IGNORE INTO {$wpdb->options} ( option_name, option_value, autoload ) VALUES ( %s, %s, 'no' )",
+				self::BURN_PREFIX . hash( 'sha256', $jti ),
+				(string) $until
+			)
+		);
+		if ( 1 !== (int) $inserted ) {
+			return false;
+		}
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery -- Expired burns are removed by name prefix and value, which the options API can't do.
+		$wpdb->query( $wpdb->prepare( "DELETE FROM {$wpdb->options} WHERE option_name LIKE %s AND option_value < %d", $wpdb->esc_like( self::BURN_PREFIX ) . '%', $now ) );
 
 		return true;
 	}
@@ -185,7 +254,7 @@ class SignedRequest {
 
 	/**
 	 * The public key with the id, as PEM, from the cached key set, or from a
-	 * fresh one when the cache does not have it.
+	 * fresh one when the cache does not have it or has expired (KEYS_TTL).
 	 *
 	 * @param string $kid The key id.
 	 *
@@ -213,7 +282,7 @@ class SignedRequest {
 			return null;
 		}
 		delete_transient( self::FETCH_FAILED_TRANSIENT );
-		set_transient( self::KEYS_TRANSIENT, $keys, DAY_IN_SECONDS );
+		set_transient( self::KEYS_TRANSIENT, $keys, self::KEYS_TTL );
 		self::$key_unknown = ! isset( $keys[ $kid ] );
 
 		return $keys[ $kid ] ?? null;

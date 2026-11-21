@@ -11,6 +11,9 @@ namespace Scanfully\Tests\Unit\Manage;
  * Stands in for $wpdb with the statements the ledger sends: an INSERT
  * IGNORE claim, a compare-and-swap UPDATE, reads by name and prefix, and
  * deletes. prepare() hands the statement and its values through as they are.
+ * Also the counters' atomic increment (INSERT ... ON DUPLICATE KEY UPDATE),
+ * and deletes by prefix of the rows whose value is below a number or whose
+ * name is not one of a few.
  */
 final class FakeWpdb {
 
@@ -94,6 +97,15 @@ final class FakeWpdb {
 			$this->add( (string) $args[0], (string) $args[1] );
 			return 1;
 		}
+		if ( 0 === strpos( $sql, 'INSERT INTO' ) && false !== strpos( $sql, 'ON DUPLICATE KEY UPDATE option_value = option_value + 1' ) ) {
+			$name = (string) $args[0];
+			if ( isset( $this->rows[ $name ] ) ) {
+				$this->rows[ $name ] = (string) ( (int) $this->rows[ $name ] + 1 );
+				return 2;
+			}
+			$this->add( $name, '1' );
+			return 1;
+		}
 		if ( 0 === strpos( $sql, 'UPDATE' ) ) {
 			[ $value, $name, $old ] = $args;
 			if ( ! isset( $this->rows[ $name ] ) || $this->rows[ $name ] !== $old ) {
@@ -109,6 +121,28 @@ final class FakeWpdb {
 			}
 			unset( $this->rows[ $name ] );
 			return 1;
+		}
+		if ( 0 === strpos( $sql, 'DELETE' ) && false !== strpos( $sql, 'option_value < %d' ) ) {
+			[ $pattern, $below ] = $args;
+			$removed             = 0;
+			foreach ( $this->names( (string) $pattern ) as $name ) {
+				if ( (int) $this->rows[ $name ] < (int) $below ) {
+					unset( $this->rows[ $name ] );
+					++$removed;
+				}
+			}
+			return $removed;
+		}
+		if ( 0 === strpos( $sql, 'DELETE' ) && false !== strpos( $sql, 'NOT IN' ) ) {
+			$keep    = array_map( 'strval', array_slice( $args, 1 ) );
+			$removed = 0;
+			foreach ( $this->names( (string) $args[0] ) as $name ) {
+				if ( ! in_array( $name, $keep, true ) ) {
+					unset( $this->rows[ $name ] );
+					++$removed;
+				}
+			}
+			return $removed;
 		}
 		if ( 0 === strpos( $sql, 'DELETE' ) ) {
 			$removed = 0;
