@@ -181,6 +181,18 @@ final class SignedRequestTest extends TestCase {
 		$this->assertTrue( $this->verify( $this->signed( [ 'aud' => self::SITE ] ) ), 'a single audience' );
 	}
 
+	public function test_a_request_must_name_this_site_as_its_only_audience(): void {
+		$this->assertFalse( $this->verify( $this->signed( [ 'aud' => [ self::SITE, 'site-2' ] ] ) ), 'this site and another' );
+		$this->assertFalse( $this->verify( $this->signed( [ 'aud' => [ 'site-2', self::SITE ] ] ) ), 'another site and this one' );
+		$this->assertFalse( $this->verify( $this->signed( [ 'aud' => [ self::SITE, self::SITE ] ] ) ), 'this site twice' );
+		$this->assertFalse( $this->verify( $this->signed( [ 'aud' => [] ] ) ), 'no site' );
+		$this->assertFalse( $this->verify( $this->signed( [ 'aud' => null ] ) ), 'no audience' );
+		$this->assertFalse( $this->verify( $this->signed( [ 'aud' => [ 'x' => self::SITE ] ] ) ), 'an object' );
+		$this->assertTrue( $this->verify( $this->signed( [ 'aud' => [ self::SITE ] ] ) ), 'a list of this site alone' );
+		$this->assertFalse( SignedRequest::verify( $this->signed( [ 'aud' => '' ] ), '', 'sync', 'wordpress:read' ), 'a site without an id' );
+		$this->assertFalse( SignedRequest::names_only( '', '' ) );
+	}
+
 	public function test_times_allow_some_clock_skew_only(): void {
 		$this->assertTrue( $this->verify( $this->signed( [ 'exp' => time() - 60 ] ) ) );
 		$this->assertFalse( $this->verify( $this->signed( [ 'exp' => time() - SignedRequest::LEEWAY - 60 ] ) ) );

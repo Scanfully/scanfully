@@ -342,7 +342,7 @@ final class Controller {
 		if ( ( $claims['iss'] ?? '' ) !== Main::get_oauth_url() ) {
 			return self::REASON_ISSUER;
 		}
-		if ( ! self::names_only( $claims['aud'] ?? null, (string) OptionsController::get_options()->site_id ) ) {
+		if ( ! SignedRequest::names_only( $claims['aud'] ?? null, (string) OptionsController::get_options()->site_id ) ) {
 			return self::REASON_AUDIENCE;
 		}
 		if ( Connect\Address::moved() ) {
@@ -455,26 +455,6 @@ final class Controller {
 			'name'    => $name,
 			'via'     => $via,
 		];
-	}
-
-	/**
-	 * Whether an audience names this site and nothing else: the site id as a
-	 * string, or a list holding only it.
-	 *
-	 * @param mixed  $audience The aud claim.
-	 * @param string $site_id  The site's Scanfully id.
-	 *
-	 * @return bool
-	 */
-	private static function names_only( $audience, string $site_id ): bool {
-		if ( '' === $site_id ) {
-			return false;
-		}
-		if ( is_string( $audience ) ) {
-			return $audience === $site_id;
-		}
-
-		return is_array( $audience ) && [ $site_id ] === array_values( $audience );
 	}
 
 	/**

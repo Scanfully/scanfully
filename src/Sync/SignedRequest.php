@@ -11,10 +11,10 @@ use Scanfully\Main;
 
 /**
  * Checks a request Scanfully signed for this site: a short JWT (RS256) that
- * names Scanfully (iss), this site (aud), the action (sub) and the scopes of
- * the site's connection, checked against the public keys Scanfully publishes.
- * Neither side keeps a shared secret: the plugin needs no token of its own to
- * tell Scanfully's requests from anyone else's.
+ * names Scanfully (iss), this site and no other (aud), the action (sub) and
+ * the scopes of the site's connection, checked against the public keys
+ * Scanfully publishes. Neither side keeps a shared secret: the plugin needs
+ * no token of its own to tell Scanfully's requests from anyone else's.
  */
 class SignedRequest {
 
@@ -108,11 +108,9 @@ class SignedRequest {
 			return false;
 		}
 
-		$audience = $claims['aud'] ?? null;
-		$audience = is_string( $audience ) ? [ $audience ] : ( is_array( $audience ) ? $audience : [] );
-		$scopes   = isset( $claims['scope'] ) && is_string( $claims['scope'] ) ? explode( ' ', $claims['scope'] ) : [];
+		$scopes = isset( $claims['scope'] ) && is_string( $claims['scope'] ) ? explode( ' ', $claims['scope'] ) : [];
 		if ( ( $claims['iss'] ?? '' ) !== Main::get_oauth_url()
-			|| ! in_array( $site_id, $audience, true )
+			|| ! self::names_only( $claims['aud'] ?? null, $site_id )
 			|| ( $claims['sub'] ?? '' ) !== $action
 			|| ! in_array( $scope, $scopes, true )
 			|| ! isset( $claims['exp'] ) || ! is_numeric( $claims['exp'] ) || (int) $claims['exp'] < $now - self::LEEWAY
@@ -123,6 +121,28 @@ class SignedRequest {
 
 		// each request once: a copy of it, seen in a log, does nothing.
 		return self::burn( $claims['jti'], (int) $claims['exp'] + self::LEEWAY, $now );
+	}
+
+	/**
+	 * Whether an audience names this site and nothing else: the site id as a
+	 * string, or a list holding only it (not an object). Scanfully signs
+	 * every token for one site; a token that names more than one is taken by
+	 * none of them.
+	 *
+	 * @param mixed  $audience The aud claim.
+	 * @param string $site_id  The site's Scanfully id.
+	 *
+	 * @return bool
+	 */
+	public static function names_only( $audience, string $site_id ): bool {
+		if ( '' === $site_id ) {
+			return false;
+		}
+		if ( is_string( $audience ) ) {
+			return $audience === $site_id;
+		}
+
+		return [ $site_id ] === $audience;
 	}
 
 	/**

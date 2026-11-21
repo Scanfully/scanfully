@@ -98,7 +98,7 @@ final class JobToken {
 			? hash( 'sha256', $job['params_json'] )
 			: self::params_hash( $job['params'] );
 		if ( ( $claims['iss'] ?? '' ) !== Main::get_oauth_url()
-			|| ! self::names_only( $claims['aud'] ?? null, $site_id )
+			|| ! SignedRequest::names_only( $claims['aud'] ?? null, $site_id )
 			|| ( $claims['sub'] ?? '' ) !== $job['action']
 			|| ( $claims['jti'] ?? '' ) !== $job['id']
 			|| ! isset( $claims['attempt'] ) || ! is_int( $claims['attempt'] ) || $claims['attempt'] !== (int) ( $job['attempt'] ?? 0 )
@@ -140,7 +140,7 @@ final class JobToken {
 		}
 		$params_hash = isset( $claims['params_hash'] ) && is_string( $claims['params_hash'] ) ? strtolower( $claims['params_hash'] ) : '';
 		if ( ( $claims['iss'] ?? '' ) !== Main::get_oauth_url()
-			|| ! self::names_only( $claims['aud'] ?? null, $site_id )
+			|| ! SignedRequest::names_only( $claims['aud'] ?? null, $site_id )
 			|| ( $claims['sub'] ?? '' ) !== self::QUEUED_SUB
 			|| ( $claims['jti'] ?? '' ) !== $job['id'] || ( $claims['jti'] ?? '' ) !== ( $job_claims['jti'] ?? null )
 			|| ( $claims['action'] ?? '' ) !== $job['action'] || ( $claims['action'] ?? '' ) !== ( $job_claims['sub'] ?? null )
@@ -170,23 +170,6 @@ final class JobToken {
 		$claims = json_decode( (string) base64_decode( strtr( $parts[1], '-_', '+/' ), true ), true ); // phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.obfuscation_base64_decode -- JWTs are base64url.
 
 		return is_array( $claims ) && isset( $claims['exp'] ) && is_int( $claims['exp'] ) ? $claims['exp'] : null;
-	}
-
-	/**
-	 * Whether an audience names this site and nothing else: the site id as a
-	 * string, or a list holding only it.
-	 *
-	 * @param mixed  $audience The aud claim.
-	 * @param string $site_id  The site's Scanfully id.
-	 *
-	 * @return bool
-	 */
-	private static function names_only( $audience, string $site_id ): bool {
-		if ( is_string( $audience ) ) {
-			return $audience === $site_id;
-		}
-
-		return is_array( $audience ) && [ $site_id ] === array_values( $audience );
 	}
 
 	/**
