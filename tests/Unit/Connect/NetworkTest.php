@@ -209,6 +209,15 @@ final class NetworkTest extends TestCase {
 	}
 
 	/**
+	 * The URLs of the requests sent.
+	 *
+	 * @return string[]
+	 */
+	private function urls(): array {
+		return array_map( static fn( array $post ): string => $post[0], $this->posts );
+	}
+
+	/**
 	 * Route the request in $_GET and return where it ended: a redirect or a die.
 	 *
 	 * @return string
@@ -358,5 +367,20 @@ final class NetworkTest extends TestCase {
 		];
 		$this->assertStringStartsWith( 'die: You do not have permission', $this->request() );
 		$this->assertSame( [], $this->posts );
+	}
+
+	public function test_a_copy_of_the_network_reports_no_deactivation(): void {
+		$this->connected( true, 'network-1' );
+		$this->site_options['scanfully_connect_address'] = hash( 'sha256', 'scanfully.com' );
+		$this->options['home']                           = 'https://staging.scanfully.com';
+		$this->assertTrue( OptionsController::network_scope() );
+
+		Controller::report_deactivated();
+		$this->assertSame( [], $this->urls(), 'the connection is the original network\'s' );
+
+		$this->options['home'] = 'https://scanfully.com';
+		Controller::report_deactivated();
+		$this->assertSame( [ 'https://api.scanfully.com/v1/sites/network-1/connect/deactivated' ], $this->urls(), 'the network itself' );
+		$this->assertSame( 'Bearer sfy_sat_network-1', $this->posts[0][1]['headers']['Authorization'] );
 	}
 }

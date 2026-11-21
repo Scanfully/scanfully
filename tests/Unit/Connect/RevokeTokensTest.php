@@ -31,6 +31,13 @@ final class RevokeTokensTest extends TestCase {
 	 */
 	private object $user;
 
+	/**
+	 * The requests sent, as [ url, args ] pairs, by record_requests().
+	 *
+	 * @var array<int, array{string, array<string, mixed>}>
+	 */
+	private array $posts = [];
+
 	protected function setUp(): void {
 		parent::setUp();
 		$this->options = [];
@@ -44,6 +51,54 @@ final class RevokeTokensTest extends TestCase {
 		Functions\when( 'wp_get_current_user' )->alias( fn() => $this->user );
 		Functions\when( 'wp_json_encode' )->alias( static fn( $data ) => json_encode( $data ) ); // phpcs:ignore WordPress.WP.AlternativeFunctions.json_encode_json_encode -- WordPress is not loaded in unit tests.
 		Functions\when( 'is_email' )->alias( static fn( $value ) => false !== filter_var( $value, FILTER_VALIDATE_EMAIL ) ? $value : false );
+		Functions\when( 'wp_remote_retrieve_response_code' )->alias( static fn( $resp ) => $resp instanceof \WP_Error ? '' : $resp['response']['code'] );
+		Functions\when( 'wp_parse_url' )->alias( 'parse_url' );
+		$this->posts = [];
+	}
+
+	/**
+	 * Record every request, and answer it by the end of its URL: a status, or
+	 * null for a request that fails. Unlisted: 204.
+	 *
+	 * @param array<string, int|null> $answers The answers.
+	 *
+	 * @return void
+	 */
+	private function record_requests( array $answers ): void {
+		Functions\when( 'wp_remote_post' )->alias(
+			function ( string $url, array $args ) use ( $answers ) {
+				$this->posts[] = [ $url, $args ];
+				foreach ( $answers as $end => $code ) {
+					if ( substr( $url, -strlen( $end ) ) === $end ) {
+						return null === $code ? new \WP_Error( 'http_request_failed', 'cURL error 28: Operation timed out' ) : [ 'response' => [ 'code' => $code ] ];
+					}
+				}
+				return [ 'response' => [ 'code' => 204 ] ];
+			}
+		);
+	}
+
+	/**
+	 * A connected site with both tokens.
+	 *
+	 * @return array<string, string>
+	 */
+	private function connected(): array {
+		return [
+			'scanfully_connect_is_connected'  => 'yes',
+			'scanfully_connect_site_id'       => 'site-123',
+			'scanfully_connect_access_token'  => 'access-abc',
+			'scanfully_connect_refresh_token' => 'refresh-xyz',
+		];
+	}
+
+	/**
+	 * The URLs of the recorded requests.
+	 *
+	 * @return string[]
+	 */
+	private function urls(): array {
+		return array_map( static fn( array $post ): string => $post[0], $this->posts );
 	}
 
 	/**
@@ -154,5 +209,20 @@ final class RevokeTokensTest extends TestCase {
 
 		Controller::revoke_tokens();
 		$this->addToAssertionCount( 1 );
+	}
+
+	public function test_a_copy_of_the_site_reports_no_deactivation(): void {
+		$this->options = $this->connected() + [
+			'home'                      => 'https://staging.scanfully.com',
+			'scanfully_connect_address' => hash( 'sha256', 'scanfully.com' ),
+		];
+		$this->record_requests( [] );
+
+		Controller::report_deactivated();
+		$this->assertSame( [], $this->posts, 'the connection is the original site\'s' );
+
+		$this->options['home'] = 'https://scanfully.com';
+		Controller::report_deactivated();
+		$this->assertSame( [ 'https://api.scanfully.com/v1/sites/site-123/connect/deactivated' ], $this->urls(), 'the site itself' );
 	}
 }

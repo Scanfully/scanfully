@@ -690,9 +690,15 @@ class Controller {
 	 * deactivation hook, before the jobs are cancelled. The tokens stay:
 	 * activating the plugin again lets it report with them.
 	 *
+	 * Not from a copy of the site (see Address), as disconnect and reconnect:
+	 * its connection is the original site's, which keeps running.
+	 *
 	 * @return void
 	 */
 	public static function report_deactivated(): void {
+		if ( Address::moved() ) {
+			return;
+		}
 		self::tell_connection( 'deactivated', [] );
 	}
 
