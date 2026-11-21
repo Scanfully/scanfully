@@ -191,6 +191,29 @@ final class ScanfullyLoginTest extends TestCase {
 		$this->assertCount( 1, json_decode( $row['option_value'], true ) );
 	}
 
+	public function test_a_signed_request_is_burned_in_a_row_of_its_own_that_is_not_autoloaded(): void {
+		$jti   = wp_generate_uuid4();
+		$token = $this->token(
+			0,
+			[
+				'sub'   => 'sync',
+				'scope' => 'wordpress:read',
+				'jti'   => $jti,
+			]
+		);
+
+		$this->assertTrue( SignedRequest::verify( $token, self::SITE, 'sync', 'wordpress:read' ) );
+		$this->assertFalse( SignedRequest::verify( $token, self::SITE, 'sync', 'wordpress:read' ), 'replayed' );
+
+		global $wpdb;
+		$name = SignedRequest::BURN_PREFIX . hash( 'sha256', $jti );
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery -- The test reads the raw row.
+		$row = $wpdb->get_row( $wpdb->prepare( "SELECT option_value, autoload FROM {$wpdb->options} WHERE option_name = %s", $name ), ARRAY_A );
+		$this->assertIsArray( $row );
+		$this->assertContains( $row['autoload'], [ 'no', 'off' ] );
+		delete_option( $name );
+	}
+
 	public function test_an_editor_a_missing_user_and_a_revoked_scope_are_refused(): void {
 		$this->assertSame( Controller::REASON_USER, Controller::attempt( $this->token( $this->make_user( 'editor' ) ), 'GET', true, time() )['reason'] );
 		$this->assertSame( Controller::REASON_USER, Controller::attempt( $this->token( 987654 ), 'GET', true, time() )['reason'] );

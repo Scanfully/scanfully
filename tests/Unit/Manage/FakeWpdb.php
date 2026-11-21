@@ -11,6 +11,7 @@ namespace Scanfully\Tests\Unit\Manage;
  * Stands in for $wpdb with the statements the ledger sends: an INSERT
  * IGNORE claim, a compare-and-swap UPDATE, reads by name and prefix, and
  * deletes. prepare() hands the statement and its values through as they are.
+ * Also deletes by prefix of the rows whose value is below a number.
  */
 final class FakeWpdb {
 
@@ -109,6 +110,17 @@ final class FakeWpdb {
 			}
 			unset( $this->rows[ $name ] );
 			return 1;
+		}
+		if ( 0 === strpos( $sql, 'DELETE' ) && false !== strpos( $sql, 'option_value < %d' ) ) {
+			[ $pattern, $below ] = $args;
+			$removed             = 0;
+			foreach ( $this->names( (string) $pattern ) as $name ) {
+				if ( (int) $this->rows[ $name ] < (int) $below ) {
+					unset( $this->rows[ $name ] );
+					++$removed;
+				}
+			}
+			return $removed;
 		}
 		if ( 0 === strpos( $sql, 'DELETE' ) ) {
 			$removed = 0;

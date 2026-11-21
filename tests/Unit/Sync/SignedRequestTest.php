@@ -9,6 +9,7 @@ namespace Scanfully\Tests\Unit\Sync;
 
 use Brain\Monkey\Functions;
 use Scanfully\Sync\SignedRequest;
+use Scanfully\Tests\Unit\Manage\FakeWpdb;
 use Yoast\WPTestUtils\BrainMonkey\TestCase;
 
 /**
@@ -39,6 +40,13 @@ final class SignedRequestTest extends TestCase {
 	 * @var array<string, mixed>
 	 */
 	private array $transients = [];
+
+	/**
+	 * The options table, for the burned jti.
+	 *
+	 * @var FakeWpdb
+	 */
+	private FakeWpdb $db;
 
 	/**
 	 * How often the key set was fetched.
@@ -81,6 +89,8 @@ final class SignedRequestTest extends TestCase {
 
 	protected function setUp(): void {
 		parent::setUp();
+		$this->db        = new FakeWpdb();
+		$GLOBALS['wpdb'] = $this->db;
 		Functions\when( 'wp_parse_url' )->alias( 'parse_url' );
 		Functions\when( 'get_transient' )->alias( fn( string $key ) => $this->transients[ $key ] ?? false );
 		Functions\when( 'delete_transient' )->justReturn( true );
@@ -100,6 +110,11 @@ final class SignedRequestTest extends TestCase {
 		);
 		Functions\when( 'wp_remote_retrieve_response_code' )->alias( fn() => $this->keys_status );
 		Functions\when( 'wp_remote_retrieve_body' )->alias( fn( $resp ) => $resp['body'] );
+	}
+
+	protected function tearDown(): void {
+		unset( $GLOBALS['wpdb'] );
+		parent::tearDown();
 	}
 
 	private static function b64url( string $bytes ): string {
@@ -221,6 +236,58 @@ final class SignedRequestTest extends TestCase {
 		$this->keys_status = 200;
 		$this->assertTrue( $this->verify( $this->signed() ) );
 		$this->assertSame( 2, $this->fetches );
+	}
+
+	public function test_the_jti_is_burned_in_one_atomic_insert_past_the_object_cache(): void {
+		$token  = $this->signed( [ 'jti' => 'jti-in-clear' ] );
+		$claims = json_decode( base64_decode( strtr( explode( '.', $token )[1], '-_', '+/' ) ), true );
+
+		$this->assertTrue( $this->verify( $token ) );
+
+		$row = SignedRequest::BURN_PREFIX . hash( 'sha256', 'jti-in-clear' );
+		$this->assertSame( (string) ( $claims['exp'] + SignedRequest::LEEWAY ), $this->db->rows[ $row ] ?? null, 'kept until the request can no longer pass' );
+		$this->assertStringNotContainsString( 'jti-in-clear', implode( ' ', array_keys( $this->db->rows ) ) );
+		$this->assertSame( [], preg_grep( '/jti/', array_keys( $this->transients ) ), 'no transient, which an object cache may drop' );
+	}
+
+	public function test_two_copies_of_a_request_at_once_pass_once(): void {
+		// The other copy's insert lands between this one's checks and its
+		// own insert: the database refuses the second row, whatever was read.
+		$token = $this->signed( [ 'jti' => 'raced' ] );
+		$this->db->add( SignedRequest::BURN_PREFIX . hash( 'sha256', 'raced' ), (string) ( time() + 600 ) );
+
+		$this->assertFalse( $this->verify( $token ), 'the copy that lost the insert' );
+	}
+
+	public function test_a_jti_stays_burned_for_as_long_as_its_request_could_pass(): void {
+		$now   = time();
+		$token = $this->signed(
+			[
+				'jti' => 'kept',
+				'exp' => $now + 300,
+			]
+		);
+		$this->assertTrue( SignedRequest::verify( $token, self::SITE, 'sync', 'wordpress:read', $now ) );
+
+		// Another request burns its jti at the last second the first one
+		// passes the expiry check: the first one's row stays.
+		$this->assertTrue( SignedRequest::verify( $this->signed(), self::SITE, 'sync', 'wordpress:read', $now + 300 + SignedRequest::LEEWAY ) );
+		$this->assertFalse( SignedRequest::verify( $token, self::SITE, 'sync', 'wordpress:read', $now + 300 + SignedRequest::LEEWAY ), 'still burned' );
+	}
+
+	public function test_a_new_burn_removes_the_burns_that_expired(): void {
+		$expired = SignedRequest::BURN_PREFIX . hash( 'sha256', 'old' );
+		$live    = SignedRequest::BURN_PREFIX . hash( 'sha256', 'recent' );
+		$this->db->add( $expired, (string) ( time() - 1 ) );
+		$this->db->add( $live, (string) ( time() + 60 ) );
+		$this->db->add( 'scanfully_other_option', '0' );
+
+		$this->assertTrue( $this->verify( $this->signed() ) );
+
+		$this->assertArrayNotHasKey( $expired, $this->db->rows );
+		$this->assertArrayHasKey( $live, $this->db->rows );
+		$this->assertArrayHasKey( 'scanfully_other_option', $this->db->rows, 'only burns are removed' );
+		$this->assertCount( 3, $this->db->rows );
 	}
 
 	public function test_the_key_set_becomes_pem_keys(): void {

@@ -29,6 +29,13 @@ class SignedRequest {
 	private const KEYS_TRANSIENT = 'scanfully_plugin_keys';
 
 	/**
+	 * Prefix of the rows of the options table that burn the jti of a signed
+	 * request: one row per request, named after the SHA-256 of its jti and
+	 * holding the last second the request could pass the expiry check.
+	 */
+	public const BURN_PREFIX = 'scanfully_jti_';
+
+	/**
 	 * Transient set when the keys are fetched for a key id the cache does
 	 * not have, before the fetch and whether it works or not, so an unknown
 	 * id or an unreachable key set costs one fetch per few minutes at most.
@@ -115,11 +122,39 @@ class SignedRequest {
 		}
 
 		// each request once: a copy of it, seen in a log, does nothing.
-		$seen = 'scanfully_jti_' . md5( $claims['jti'] );
-		if ( false !== get_transient( $seen ) ) {
+		return self::burn( $claims['jti'], (int) $claims['exp'] + self::LEEWAY, $now );
+	}
+
+	/**
+	 * Burn a signed request's jti on first sight. One INSERT IGNORE of a row
+	 * named after the jti's hash, past the options cache, decides: of two
+	 * requests with the same jti at the same moment only one inserts the
+	 * row, so only one passes, and a row is never forgotten by an object
+	 * cache while its request could still pass. A new burn removes the rows
+	 * whose requests can no longer pass the expiry check.
+	 *
+	 * @param string $jti   The jti.
+	 * @param int    $until The last second the request passes the expiry check.
+	 * @param int    $now   The time.
+	 *
+	 * @return bool Whether the jti was not seen before and is burned now.
+	 */
+	private static function burn( string $jti, int $until, int $now ): bool {
+		global $wpdb;
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery -- An atomic first write must bypass the options cache.
+		$inserted = $wpdb->query(
+			$wpdb->prepare(
+				"INSERT IGNORE INTO {$wpdb->options} ( option_name, option_value, autoload ) VALUES ( %s, %s, 'no' )",
+				self::BURN_PREFIX . hash( 'sha256', $jti ),
+				(string) $until
+			)
+		);
+		if ( 1 !== (int) $inserted ) {
 			return false;
 		}
-		set_transient( $seen, 1, max( 60, (int) $claims['exp'] - $now + self::LEEWAY ) );
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery -- Expired burns are removed by name prefix and value, which the options API can't do.
+		$wpdb->query( $wpdb->prepare( "DELETE FROM {$wpdb->options} WHERE option_name LIKE %s AND option_value < %d", $wpdb->esc_like( self::BURN_PREFIX ) . '%', $now ) );
 
 		return true;
 	}
