@@ -678,10 +678,20 @@ class Controller {
 	 * site was disconnected, and by whom, so the site's owner learns why the
 	 * plugin stopped reporting.
 	 *
-	 * @return void
+	 * The API refuses an access token that expired (a site whose WP-Cron
+	 * did not run for days), while the refresh token would keep working
+	 * there. When the revoke is not confirmed, the refresh token is revoked
+	 * at the OAuth server instead, which ends the connection too. The caller
+	 * forgets the tokens whatever the outcome.
+	 *
+	 * @return bool Whether the API confirmed either revoke.
 	 */
-	public static function revoke_tokens(): void {
-		self::tell_connection( 'revoke', [ 'reason' => 'disconnected' ] );
+	public static function revoke_tokens(): bool {
+		if ( self::tell_connection( 'revoke', [ 'reason' => 'disconnected' ] ) ) {
+			return true;
+		}
+
+		return OAuth::revoke( OptionsController::get_option( 'refresh_token' ) );
 	}
 
 	/**
@@ -710,18 +720,18 @@ class Controller {
 	 * @param string $action The connect route: revoke or deactivated.
 	 * @param array  $body   What the request says, besides who did it.
 	 *
-	 * @return void
+	 * @return bool Whether the API answered with a 2xx.
 	 */
-	private static function tell_connection( string $action, array $body ): void {
+	private static function tell_connection( string $action, array $body ): bool {
 		$site_id      = OptionsController::get_option( 'site_id' );
 		$access_token = OptionsController::get_option( 'access_token' );
 		if ( '' === $site_id || '' === $access_token ) {
-			return;
+			return false;
 		}
 
 		$body['by'] = \Scanfully\Events\Event::safe_display_name( wp_get_current_user() );
 
-		wp_remote_post(
+		$resp = wp_remote_post(
 			Main::get_api_url() . '/sites/' . rawurlencode( $site_id ) . '/connect/' . $action,
 			[
 				'headers'     => [
@@ -735,6 +745,9 @@ class Controller {
 				'sslverify'   => Main::get_sslverify(),
 			]
 		);
+		$code = (int) wp_remote_retrieve_response_code( $resp );
+
+		return $code >= 200 && $code < 300;
 	}
 
 	/**

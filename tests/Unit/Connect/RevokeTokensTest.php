@@ -14,6 +14,7 @@ use Yoast\WPTestUtils\BrainMonkey\TestCase;
 /**
  * @covers \Scanfully\Connect\Controller::revoke_tokens
  * @covers \Scanfully\Connect\Controller::report_deactivated
+ * @covers \Scanfully\Connect\OAuth::revoke
  */
 final class RevokeTokensTest extends TestCase {
 
@@ -209,6 +210,108 @@ final class RevokeTokensTest extends TestCase {
 
 		Controller::revoke_tokens();
 		$this->addToAssertionCount( 1 );
+	}
+
+	/**
+	 * @dataProvider provide_unconfirmed_revokes
+	 *
+	 * @param int|null $answer What connect/revoke answers: a status, or null when the request fails.
+	 */
+	public function test_an_unconfirmed_revoke_falls_back_to_the_refresh_token( ?int $answer ): void {
+		$this->options = $this->connected();
+		$this->record_requests(
+			[
+				'/connect/revoke' => $answer,
+				'/oauth/revoke'   => 200,
+			]
+		);
+
+		$this->assertTrue( Controller::revoke_tokens() );
+
+		$this->assertSame(
+			[
+				'https://api.scanfully.com/v1/sites/site-123/connect/revoke',
+				'https://api.scanfully.com/oauth/revoke',
+			],
+			$this->urls()
+		);
+		$args = $this->posts[1][1];
+		$this->assertSame( 'application/x-www-form-urlencoded', $args['headers']['Content-Type'] );
+		$this->assertSame(
+			[
+				'token'           => 'refresh-xyz',
+				'token_type_hint' => 'refresh_token',
+				'client_id'       => 'wordpress-plugin',
+			],
+			$args['body']
+		);
+		$this->assertArrayNotHasKey( 'Authorization', $args['headers'], 'the token is in the form' );
+		$this->assertLessThanOrEqual( 5, $args['timeout'] );
+		$this->assertTrue( $args['sslverify'] );
+	}
+
+	/**
+	 * @return array<string, array{int|null}>
+	 */
+	public function provide_unconfirmed_revokes(): array {
+		return [
+			'expired access token' => [ 401 ],
+			'server error'         => [ 500 ],
+			'request failed'       => [ null ],
+		];
+	}
+
+	public function test_a_confirmed_revoke_needs_no_refresh_token_revoke(): void {
+		$this->options = $this->connected();
+		$this->record_requests( [ '/connect/revoke' => 204 ] );
+
+		$this->assertTrue( Controller::revoke_tokens() );
+		$this->assertSame( [ 'https://api.scanfully.com/v1/sites/site-123/connect/revoke' ], $this->urls() );
+	}
+
+	/**
+	 * @dataProvider provide_unconfirmed_revokes
+	 *
+	 * @param int|null $answer What the OAuth server answers: a status, or null when the request fails.
+	 */
+	public function test_a_revoke_neither_route_confirms_reports_false( ?int $answer ): void {
+		$this->options = $this->connected();
+		$this->record_requests(
+			[
+				'/connect/revoke' => 401,
+				'/oauth/revoke'   => $answer,
+			]
+		);
+
+		$this->assertFalse( Controller::revoke_tokens() );
+		$this->assertCount( 2, $this->posts );
+	}
+
+	public function test_a_refresh_token_alone_is_revoked_at_the_oauth_server(): void {
+		$this->options = [ 'scanfully_connect_refresh_token' => 'refresh-xyz' ];
+		$this->record_requests( [ '/oauth/revoke' => 200 ] );
+
+		$this->assertTrue( Controller::revoke_tokens() );
+		$this->assertSame( [ 'https://api.scanfully.com/oauth/revoke' ], $this->urls() );
+	}
+
+	public function test_the_oauth_server_follows_the_api_address(): void {
+		$this->options = $this->connected();
+		$this->record_requests( [ '/connect/revoke' => 401 ] );
+		Functions\when( 'apply_filters' )->alias( static fn( string $hook, $value ) => 'scanfully_api_url' === $hook ? 'http://api.scanfully.test:8080/v1' : $value );
+
+		Controller::revoke_tokens();
+
+		$this->assertSame( 'http://api.scanfully.test:8080/oauth/revoke', $this->urls()[1] ?? '' );
+	}
+
+	public function test_a_deactivation_never_revokes(): void {
+		$this->options = $this->connected();
+		$this->record_requests( [ '/connect/deactivated' => 401 ] );
+
+		Controller::report_deactivated();
+
+		$this->assertSame( [ 'https://api.scanfully.com/v1/sites/site-123/connect/deactivated' ], $this->urls(), 'the tokens stay for when the plugin is activated again' );
 	}
 
 	public function test_a_copy_of_the_site_reports_no_deactivation(): void {

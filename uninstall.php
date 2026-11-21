@@ -48,7 +48,8 @@ function scanfully_uninstall_revoke_tokens(): void {
 	}
 	scanfully_uninstall_revoke(
 		(string) get_option( 'scanfully_connect_site_id', '' ),
-		(string) get_option( 'scanfully_connect_access_token', '' )
+		(string) get_option( 'scanfully_connect_access_token', '' ),
+		(string) get_option( 'scanfully_connect_refresh_token', '' )
 	);
 }
 
@@ -97,39 +98,82 @@ function scanfully_uninstall_normalize_address( string $url ): string {
 /**
  * Ask the API to revoke a connection's tokens: a site's own, or a network's.
  *
- * @param string $site_id      The connection's Scanfully site id.
- * @param string $access_token Its access token.
+ * The API refuses an access token that expired, while the refresh token
+ * would keep working there: when the revoke is not confirmed, the refresh
+ * token is revoked at the OAuth server instead (RFC 7009), which ends the
+ * connection too. The tokens are deleted afterwards whatever the outcome.
+ *
+ * @param string $site_id       The connection's Scanfully site id.
+ * @param string $access_token  Its access token.
+ * @param string $refresh_token Its refresh token.
  *
  * @return void
  */
-function scanfully_uninstall_revoke( string $site_id, string $access_token ): void {
-	if ( '' === $site_id || '' === $access_token ) {
-		return;
-	}
-
+function scanfully_uninstall_revoke( string $site_id, string $access_token, string $refresh_token ): void {
 	$api_url = (string) apply_filters( 'scanfully_api_url', 'https://api.scanfully.com/v1' );
 
-	// Say the plugin was deleted, and by whom, so the site's owner learns why
-	// it stopped reporting.
+	if ( '' !== $site_id && '' !== $access_token ) {
+		// Say the plugin was deleted, and by whom, so the site's owner learns
+		// why it stopped reporting.
+		$resp = wp_remote_post(
+			$api_url . '/sites/' . rawurlencode( $site_id ) . '/connect/revoke',
+			[
+				'headers'     => [
+					'Authorization' => sprintf( 'Bearer %s', $access_token ),
+					'Content-Type'  => 'application/json',
+				],
+				'body'        => wp_json_encode(
+					[
+						'reason' => 'uninstalled',
+						'by'     => scanfully_uninstall_user_name(),
+					]
+				),
+				'timeout'     => 5,
+				'blocking'    => true,
+				'httpversion' => '1.0',
+				'sslverify'   => (bool) apply_filters( 'scanfully_sslverify', true ),
+			]
+		);
+		$code = (int) wp_remote_retrieve_response_code( $resp );
+		if ( $code >= 200 && $code < 300 ) {
+			return;
+		}
+	}
+
+	if ( '' === $refresh_token ) {
+		return;
+	}
+	// The same request the plugin's OAuth class sends to revoke a token.
 	wp_remote_post(
-		$api_url . '/sites/' . rawurlencode( $site_id ) . '/connect/revoke',
+		scanfully_uninstall_oauth_url( $api_url ) . '/oauth/revoke',
 		[
-			'headers'     => [
-				'Authorization' => sprintf( 'Bearer %s', $access_token ),
-				'Content-Type'  => 'application/json',
+			'headers'     => [ 'Content-Type' => 'application/x-www-form-urlencoded' ],
+			'body'        => [
+				'token'           => $refresh_token,
+				'token_type_hint' => 'refresh_token',
+				'client_id'       => 'wordpress-plugin',
 			],
-			'body'        => wp_json_encode(
-				[
-					'reason' => 'uninstalled',
-					'by'     => scanfully_uninstall_user_name(),
-				]
-			),
 			'timeout'     => 5,
 			'blocking'    => true,
 			'httpversion' => '1.0',
 			'sslverify'   => (bool) apply_filters( 'scanfully_sslverify', true ),
 		]
 	);
+}
+
+/**
+ * The address of Scanfully's OAuth server, as Main::get_oauth_url(): the
+ * origin of the API address.
+ *
+ * @param string $api_url The API address.
+ *
+ * @return string
+ */
+function scanfully_uninstall_oauth_url( string $api_url ): string {
+	$parts  = wp_parse_url( $api_url );
+	$origin = ( $parts['scheme'] ?? 'https' ) . '://' . ( $parts['host'] ?? '' ) . ( isset( $parts['port'] ) ? ':' . $parts['port'] : '' );
+
+	return (string) apply_filters( 'scanfully_oauth_url', $origin );
 }
 
 /**
@@ -289,7 +333,8 @@ function scanfully_uninstall_network_connection(): void {
 	if ( ! scanfully_uninstall_moved( (string) get_site_option( 'scanfully_connect_address', '' ), (string) get_blog_option( get_main_site_id(), 'home', '' ) ) ) {
 		scanfully_uninstall_revoke(
 			(string) get_site_option( 'scanfully_connect_site_id', '' ),
-			(string) get_site_option( 'scanfully_connect_access_token', '' )
+			(string) get_site_option( 'scanfully_connect_access_token', '' ),
+			(string) get_site_option( 'scanfully_connect_refresh_token', '' )
 		);
 	}
 

@@ -274,6 +274,63 @@ final class UninstallTest extends TestCase {
 		$this->assertSame( [ 'https://api.scanfully.com/v1/sites/site-1/connect/revoke' ], $this->urls() );
 	}
 
+	/**
+	 * @dataProvider provide_unconfirmed_revokes
+	 *
+	 * @param int|null $answer What connect/revoke answers: a status, or null when the request fails.
+	 */
+	public function test_an_unconfirmed_revoke_falls_back_to_the_refresh_token( ?int $answer ): void {
+		$this->connect( 1, 'scanfully.com' );
+		$this->answers = [ '/connect/revoke' => $answer ];
+
+		$this->uninstall();
+
+		$this->assertSame(
+			[
+				'https://api.scanfully.com/v1/sites/site-1/connect/revoke',
+				'https://api.scanfully.com/oauth/revoke',
+			],
+			$this->urls()
+		);
+		$args = $this->posts[1][1];
+		$this->assertSame( 'application/x-www-form-urlencoded', $args['headers']['Content-Type'] );
+		$this->assertSame(
+			[
+				'token'           => 'sfy_srt_1',
+				'token_type_hint' => 'refresh_token',
+				'client_id'       => 'wordpress-plugin',
+			],
+			$args['body']
+		);
+		$this->assertArrayNotHasKey( 'Authorization', $args['headers'] );
+		$this->assertLessThanOrEqual( 5, $args['timeout'] );
+		$this->assertSame( [], $this->left( 1 ), 'the tokens go whatever the answer' );
+	}
+
+	/**
+	 * @return array<string, array{int|null}>
+	 */
+	public function provide_unconfirmed_revokes(): array {
+		return [
+			'expired access token' => [ 401 ],
+			'server error'         => [ 500 ],
+			'request failed'       => [ null ],
+		];
+	}
+
+	public function test_the_tokens_go_when_neither_revoke_is_confirmed(): void {
+		$this->connect( 1, 'scanfully.com' );
+		$this->answers = [
+			'/connect/revoke' => 401,
+			'/oauth/revoke'   => null,
+		];
+
+		$this->uninstall();
+
+		$this->assertCount( 2, $this->posts );
+		$this->assertSame( [], $this->left( 1 ) );
+	}
+
 	public function test_a_copy_of_the_whole_network_revokes_nothing(): void {
 		$this->multisite          = true;
 		$this->options[1]['home'] = 'https://staging.network.test';
@@ -307,18 +364,21 @@ final class UninstallTest extends TestCase {
 			'scanfully_connect_refresh_token' => 'sfy_srt_net',
 			'scanfully_connect_address'       => hash( 'sha256', 'network.test' ),
 		];
+		$this->answers      = [ '/sites/net-site/connect/revoke' => 401 ];
 
 		$this->uninstall();
 
 		$this->assertSame(
 			[
 				'https://api.scanfully.com/v1/sites/net-site/connect/revoke',
+				'https://api.scanfully.com/oauth/revoke',
 				'https://api.scanfully.com/v1/sites/site-2/connect/revoke',
 			],
 			$this->urls()
 		);
 		$this->assertSame( 'Bearer sfy_sat_net', $this->posts[0][1]['headers']['Authorization'] );
-		$this->assertSame( 'Bearer sfy_sat_2', $this->posts[1][1]['headers']['Authorization'] );
+		$this->assertSame( 'sfy_srt_net', $this->posts[1][1]['body']['token'], 'the network\'s expired access token falls back to its refresh token' );
+		$this->assertSame( 'Bearer sfy_sat_2', $this->posts[2][1]['headers']['Authorization'] );
 		$this->assertSame( [], $this->site_options );
 		$this->assertSame( [], $this->left( 2 ) );
 	}

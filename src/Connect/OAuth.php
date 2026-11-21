@@ -145,6 +145,38 @@ class OAuth {
 	}
 
 	/**
+	 * Revoke a refresh token at the revocation endpoint (RFC 7009), which
+	 * ends the site's connection with every token of it. A refresh token of
+	 * the legacy routes works there too. Best effort with a short timeout.
+	 *
+	 * @param string $refresh_token The refresh token.
+	 *
+	 * @return bool Whether the API took the revocation.
+	 */
+	public static function revoke( string $refresh_token ): bool {
+		if ( '' === $refresh_token ) {
+			return false;
+		}
+		$resp = wp_remote_post(
+			Main::get_oauth_url() . '/oauth/revoke',
+			[
+				'headers'     => [ 'Content-Type' => 'application/x-www-form-urlencoded' ],
+				'body'        => [
+					'token'           => $refresh_token,
+					'token_type_hint' => 'refresh_token',
+					'client_id'       => self::CLIENT_ID,
+				],
+				'timeout'     => 5,
+				'blocking'    => true,
+				'httpversion' => '1.0',
+				'sslverify'   => Main::get_sslverify(),
+			]
+		);
+
+		return 200 === (int) wp_remote_retrieve_response_code( $resp );
+	}
+
+	/**
 	 * The tokens of a token answer, in the shape the plugin stores: the
 	 * access and refresh token, when the access token expires (a date), the
 	 * site id and the granted scopes. Missing parts make it an empty array.

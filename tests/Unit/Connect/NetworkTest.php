@@ -369,6 +369,29 @@ final class NetworkTest extends TestCase {
 		$this->assertSame( [], $this->posts );
 	}
 
+	public function test_network_admin_disconnect_with_an_expired_access_token_revokes_the_refresh_token(): void {
+		$this->connected( true, 'network-1' );
+		$this->site_options['scanfully_connect_refresh_token'] = 'sfy_srt_network-1';
+		$this->network_admin                                   = true;
+		Functions\when( 'wp_remote_post' )->alias(
+			function ( string $url, array $args ) {
+				$this->posts[] = [ $url, $args ];
+				return [ false !== strpos( $url, '/connect/revoke' ) ? 401 : 200, '' ];
+			}
+		);
+		$_GET = [
+			'scanfully-disconnect'       => '1',
+			'scanfully-disconnect-nonce' => 'n',
+		];
+
+		$this->assertStringStartsWith( 'redirect: https://scanfully.com/wp-admin/network/settings.php?page=scanfully', $this->request() );
+
+		$this->assertSame( [ 'https://api.scanfully.com/v1/sites/network-1/connect/revoke', 'https://api.scanfully.com/oauth/revoke' ], $this->urls() );
+		$this->assertSame( 'sfy_srt_network-1', $this->posts[1][1]['body']['token'], 'the network\'s refresh token' );
+		$this->assertArrayNotHasKey( 'scanfully_connect_is_connected', $this->site_options, 'the network forgets its connection' );
+		$this->assertArrayNotHasKey( 'scanfully_connect_refresh_token', $this->site_options );
+	}
+
 	public function test_a_copy_of_the_network_reports_no_deactivation(): void {
 		$this->connected( true, 'network-1' );
 		$this->site_options['scanfully_connect_address'] = hash( 'sha256', 'scanfully.com' );
