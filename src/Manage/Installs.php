@@ -180,7 +180,7 @@ final class Installs extends Action {
 	private static function present( string $kind, string $installed, string $version, JobRun $run, float $started, array $extra ): void {
 		throw new JobFailed(
 			'already_installed',
-			'' === $version || $version === $installed
+			'' === $version || self::same_version( $installed, $version )
 				? sprintf( 'The %s is installed already, at version %s: Scanfully installed nothing.', $kind, $installed )
 				: sprintf( 'The %1$s is installed already, at version %2$s, not %3$s: Scanfully installs only what is not on the site. Update the %1$s instead.', $kind, $installed, $version ),
 			self::partial( $installed, $installed, [], $run, $started, $extra )
@@ -265,21 +265,6 @@ final class Installs extends Action {
 			'package' => $package,
 			'version' => $wanted,
 		];
-	}
-
-	/**
-	 * Whether two versions are the same release: 5.2 is 5.2.0, as WordPress
-	 * and wordpress.org write versions both ways.
-	 *
-	 * @param string $a A version.
-	 * @param string $b Another.
-	 *
-	 * @return bool
-	 */
-	private static function same_version( string $a, string $b ): bool {
-		$trim = static fn( string $v ): string => (string) preg_replace( '/(\.0+)+$/', '', trim( $v ) );
-
-		return '' !== $a && ( $a === $b || version_compare( $trim( $a ), $trim( $b ), '==' ) );
 	}
 
 	/**

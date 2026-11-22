@@ -206,6 +206,52 @@ abstract class Action {
 	}
 
 	/**
+	 * Whether two versions are the same release: 5.2 is 5.2.0, as WordPress,
+	 * wordpress.org and the update servers of premium plugins write versions
+	 * both ways.
+	 *
+	 * @param string $a A version.
+	 * @param string $b Another.
+	 *
+	 * @return bool
+	 */
+	protected static function same_version( string $a, string $b ): bool {
+		return '' !== $a && ( $a === $b || version_compare( self::release( $a ), self::release( $b ), '==' ) );
+	}
+
+	/**
+	 * Whether a version is an older release than another: 5.1.9 is older
+	 * than 5.2, and 5.2 is not older than 5.2.0.
+	 *
+	 * @param string $version The version.
+	 * @param string $than    The version to compare with.
+	 *
+	 * @return bool
+	 */
+	protected static function older_version( string $version, string $than ): bool {
+		return '' !== $version && '' !== $than && ! self::same_version( $version, $than )
+			&& version_compare( self::release( $version ), self::release( $than ), '<' );
+	}
+
+	/**
+	 * A version without a leading v and without the trailing zero parts of
+	 * its numbers, so PHP compares v5.2, 5.2 and 5.2.0 as one release, and
+	 * 1.0-beta2 and 1.0.0-beta2 as one pre-release, older than 1.0.
+	 *
+	 * @param string $version The version.
+	 *
+	 * @return string
+	 */
+	private static function release( string $version ): string {
+		$version = (string) preg_replace( '/^[vV](?=[0-9])/', '', trim( $version ) );
+		if ( 1 !== preg_match( '/^([0-9]+(?:\.[0-9]+)*)(.*)$/s', $version, $parts ) ) {
+			return $version;
+		}
+
+		return preg_replace( '/(\.0+)+$/', '', $parts[1] ) . $parts[2];
+	}
+
+	/**
 	 * The error class and message of an upgrader's answer that is not a
 	 * success.
 	 *

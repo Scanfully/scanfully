@@ -26,7 +26,8 @@ use Scanfully\Main;
  * known at that point.
  *
  * A version already installed is not an error: the job's goal holds, and the
- * result says nothing changed.
+ * result says nothing changed. Versions compare as releases, so 5.2 is
+ * 5.2.0.
  *
  * The Scanfully plugin updates itself the same way, with what OwnUpdate
  * adds: never through a symbolic link, with every class of the plugin
@@ -70,7 +71,7 @@ final class Updates extends Action {
 			OwnUpdate::check( $file );
 		}
 		$previous = self::plugin_version( $file );
-		if ( '' !== $target && $target === $previous ) {
+		if ( '' !== $target && self::same_version( $previous, $target ) ) {
 			return self::partial( $previous, $previous, [ sprintf( 'The plugin is at version %s already: nothing to do.', $previous ) ], $run, $started );
 		}
 
@@ -139,7 +140,7 @@ final class Updates extends Action {
 			$back['message'] .= $guard_note;
 			self::fail( $back, $previous, $after, $skin, $run, $started );
 		}
-		if ( $after !== $offered ) {
+		if ( ! self::same_version( $after, $offered ) ) {
 			self::fail( self::wrong_version( $offered, $after ), $previous, $after, $skin, $run, $started );
 		}
 		if ( $own && null !== $before ) {
@@ -180,7 +181,7 @@ final class Updates extends Action {
 		if ( '' === $previous ) {
 			throw new JobFailed( 'not_available', sprintf( 'The theme "%s" is not installed on the site.', $stylesheet ) );
 		}
-		if ( '' !== $target && $target === $previous ) {
+		if ( '' !== $target && self::same_version( $previous, $target ) ) {
 			return self::partial( $previous, $previous, [ sprintf( 'The theme is at version %s already: nothing to do.', $previous ) ], $run, $started );
 		}
 
@@ -207,7 +208,7 @@ final class Updates extends Action {
 			}
 			self::fail( $failure, $previous, $after, $skin, $run, $started );
 		}
-		if ( $after !== $offered ) {
+		if ( ! self::same_version( $after, $offered ) ) {
 			self::fail( self::wrong_version( $offered, $after ), $previous, $after, $skin, $run, $started );
 		}
 
@@ -237,8 +238,8 @@ final class Updates extends Action {
 		$offers = get_core_updates( [ 'dismissed' => true ] );
 		$offer  = self::core_offer( is_array( $offers ) ? $offers : [], $target, $previous, (string) get_locale() );
 		$wanted = null === $offer ? '' : (string) ( $offer->current ?? '' );
-		if ( '' === $wanted || $wanted === $previous ) {
-			if ( $wanted === $previous || $target === $previous ) {
+		if ( '' === $wanted || self::same_version( $wanted, $previous ) ) {
+			if ( self::same_version( $wanted, $previous ) || self::same_version( $target, $previous ) ) {
 				return self::partial( $previous, $previous, [ sprintf( 'WordPress is at version %s already: nothing to do.', $previous ) ], $run, $started );
 			}
 			throw new JobFailed(
@@ -249,7 +250,7 @@ final class Updates extends Action {
 				self::partial( $previous, $previous, [], $run, $started )
 			);
 		}
-		if ( version_compare( $wanted, $previous, '<' ) ) {
+		if ( self::older_version( $wanted, $previous ) ) {
 			throw new JobFailed( 'not_available', sprintf( 'WordPress %s is older than the installed %s: Scanfully does not downgrade WordPress.', $wanted, $previous ), self::partial( $previous, $previous, [], $run, $started ) );
 		}
 
@@ -266,7 +267,7 @@ final class Updates extends Action {
 		if ( ! is_string( $result ) || '' === $result ) {
 			self::fail( self::failure_of( $result, $skin ), $previous, $after, $skin, $run, $started );
 		}
-		if ( $after !== $wanted ) {
+		if ( ! self::same_version( $after, $wanted ) ) {
 			self::fail( self::wrong_version( $wanted, $after ), $previous, $after, $skin, $run, $started );
 		}
 
@@ -476,7 +477,7 @@ final class Updates extends Action {
 	 */
 	private static function check_offer( ?array $offer, string $target, string $previous, JobRun $run, float $started, string $what ): void {
 		$offered = (string) ( $offer['new_version'] ?? '' );
-		if ( '' !== $target && $offered !== $target ) {
+		if ( '' !== $target && ! self::same_version( $offered, $target ) ) {
 			throw new JobFailed(
 				'not_available',
 				'' === $offered
@@ -522,7 +523,8 @@ final class Updates extends Action {
 				'message' => 'The plugin\'s files are missing after the update, so it is no longer active.',
 			];
 		}
-		if ( ! ( ( $upgraded && $version === $offered ) || $version === $previous ) ) {
+		// As releases: an update server may write 5.2 where the files say 5.2.0.
+		if ( ! ( ( $upgraded && self::same_version( $version, $offered ) ) || self::same_version( $version, $previous ) ) ) {
 			return [
 				'class'   => 'package',
 				'message' => $upgraded
