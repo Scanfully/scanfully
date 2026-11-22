@@ -29,13 +29,6 @@ final class PluginChecksumsTest extends SiteTestCase {
 	private array $installed = [];
 
 	/**
-	 * The network options (on a single site, options that are not autoloaded).
-	 *
-	 * @var array<string, mixed>
-	 */
-	private array $site_options = [];
-
-	/**
 	 * The transients.
 	 *
 	 * @var array<string, mixed>
