@@ -27,9 +27,10 @@ use Scanfully\Main;
  * ZIP uploaded to Scanfully (Package: pinned by its SHA-256, and its one
  * folder must be the installed folder) or from an encrypted backup the site
  * kept when a Manage change replaced that version (Backups: decrypted to a
- * temporary ZIP and checked against its SHA-256). Before the replace, the
- * version on disk is backed up the same way, so the rollback can be undone
- * with the exact copy too.
+ * temporary ZIP and checked against its SHA-256). A rollback keeps no
+ * backup of the newer version it replaces: rollbacks only go to older
+ * versions, so no job could put it back; a backup it read goes once it
+ * succeeded.
  *
  * The replace runs as WordPress runs an update, with its temporary backup
  * (PluginRollbackUpgrader, ThemeRollbackUpgrader), so the update event names
@@ -205,7 +206,7 @@ final class Rollbacks extends Action {
 		$folder          = dirname( $file );
 		$version         = $job['version'];
 		$before          = self::ready( 'plugins', $folder, $active, $run );
-		$extra['backup'] = Backups::keep( 'plugin', $folder, $installed, WP_PLUGIN_DIR . '/' . $folder, $run, $on_disk );
+		$extra['backup'] = Backups::skip_rollback( 'plugin', $folder, $installed, $run, $on_disk );
 		$now             = static function () use ( $extra, $file ): array {
 			return array_merge( $extra, [ 'active' => is_plugin_active( $file ) ] );
 		};
@@ -295,7 +296,7 @@ final class Rollbacks extends Action {
 		$version         = $job['version'];
 		$root            = get_theme_root( $stylesheet );
 		$before          = self::ready( 'themes', $stylesheet, $in_use, $run );
-		$extra['backup'] = Backups::keep( 'theme', $stylesheet, $installed, $root . '/' . $stylesheet, $run, $on_disk );
+		$extra['backup'] = Backups::skip_rollback( 'theme', $stylesheet, $installed, $run, $on_disk );
 
 		$skin = new UpgraderSkin( $run );
 		try {

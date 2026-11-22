@@ -540,40 +540,63 @@ final class BackupsTest extends SiteTestCase {
 		$this->assertContains( 'Scanfully removed the backup of version 1.1.0 of the plugin: that version is in place.', $run->log_lines() );
 	}
 
+	/**
+	 * Run what a rollback of the fixture plugin does with backups before it
+	 * replaces the plugin: no backup of the version on disk.
+	 *
+	 * @param JobRun $run The run.
+	 *
+	 * @return array The result's backup field.
+	 */
+	private function rollback_skips( JobRun $run ): array {
+		return Backups::skip_rollback( 'plugin', 'acme-pro', ( $this->on_disk() )(), $run, $this->on_disk() );
+	}
+
+	public function test_a_rollback_keeps_no_backup_of_the_newer_version_it_replaces(): void {
+		$this->assertSame(
+			[
+				'kept'    => false,
+				'version' => '1.0.0',
+				'reason'  => 'rollback',
+			],
+			$this->rollback_skips( $this->run )
+		);
+		$this->assertContains( 'Scanfully kept no backup of version 1.0.0 of the plugin: a rollback keeps no backup of the newer version it replaces, as rollbacks only go to older versions.', $this->run->log_lines() );
+		$this->assertDirectoryDoesNotExist( WP_CONTENT_DIR . '/' . Backups::DIR );
+	}
+
 	public function test_a_rollback_never_loses_the_backup_it_reads_before_it_succeeded(): void {
 		$this->keep();
 		$this->write_acme( '1.1.0' );
 		$this->run->clean();
 
-		// The rollback reads the backup of 1.0.0 and backs 1.1.0 up: both stay
-		// while it runs.
+		// The rollback reads the backup of 1.0.0, and fails: 1.1.0 is in
+		// place, and the backup stays for another try.
 		$failed = new JobRun( self::JOB, null, $this->tmp . '/.maintenance' );
 		Backups::restore( 'plugin', 'acme-pro', '1.0.0', $failed );
-		$this->keep( $failed );
-		$this->assertSame( [ '1.0.0', '1.1.0' ], array_column( $this->index()['backups'], 'version' ) );
-		// It failed: 1.1.0 is in place, and the backup of 1.0.0 stays for a retry.
+		$this->rollback_skips( $failed );
 		$failed->clean();
 		$this->assertSame( [ '1.0.0' ], array_column( $this->index()['backups'], 'version' ) );
 
 		// Files that say 1.0.0 are not enough: the rollback did not succeed.
 		$partly = new JobRun( self::JOB, null, $this->tmp . '/.maintenance' );
 		Backups::restore( 'plugin', 'acme-pro', '1.0.0', $partly );
-		$this->keep( $partly );
+		$this->rollback_skips( $partly );
 		$this->write_acme( '1.0.0' );
 		$partly->clean();
-		$this->assertSame( [ '1.0.0', '1.1.0' ], array_column( $this->index()['backups'], 'version' ), 'both stay' );
+		$this->assertSame( [ '1.0.0' ], array_column( $this->index()['backups'], 'version' ), 'it stays' );
 		$this->write_acme( '1.1.0' );
 
 		$done = new JobRun( self::JOB, null, $this->tmp . '/.maintenance' );
 		Backups::restore( 'plugin', 'acme-pro', '1.0.0', $done );
-		$this->keep( $done );
+		$this->rollback_skips( $done );
 		$this->write_acme( '1.0.0' );
 		Backups::rolled_back( 'plugin', 'acme-pro' );
 		$done->clean();
 
-		$this->assertSame( [ '1.1.0' ], array_column( $this->index()['backups'], 'version' ), 'the version rolled back from can be brought back' );
+		$this->assertSame( [], $this->index()['backups'], 'the copy rolled back to is in place' );
 		$this->assertContains( 'Scanfully removed the backup of version 1.0.0 of the plugin: that version is in place.', $done->log_lines() );
-		$this->assertCount( 4, self::names( $this->folder() ), 'one backup file, no decrypted ZIP' );
+		$this->assertCount( 3, self::names( $this->folder() ), 'the guard files only, no decrypted ZIP' );
 	}
 
 	public function test_nothing_goes_while_the_plugin_is_not_on_disk(): void {
@@ -584,12 +607,12 @@ final class BackupsTest extends SiteTestCase {
 		// PHP stopped while WordPress had moved the folder away.
 		$run = new JobRun( self::JOB, null, $this->tmp . '/.maintenance' );
 		Backups::restore( 'plugin', 'acme-pro', '1.0.0', $run );
-		$this->keep( $run );
+		$this->rollback_skips( $run );
 		$this->remove( WP_PLUGIN_DIR . '/acme-pro' );
 		Backups::rolled_back( 'plugin', 'acme-pro' );
 		$run->clean();
 
-		$this->assertSame( [ '1.0.0', '1.1.0' ], array_column( $this->index()['backups'], 'version' ) );
+		$this->assertSame( [ '1.0.0' ], array_column( $this->index()['backups'], 'version' ) );
 	}
 
 	public function test_expired_backups_go_before_a_new_one_unless_a_rollback_reads_them(): void {

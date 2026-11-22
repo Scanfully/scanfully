@@ -12,11 +12,11 @@ namespace Scanfully\Manage;
 
 /**
  * Encrypted backups of plugins and themes on the site, so a Scanfully Manage
- * rollback can bring back the exact folder a Manage update or rollback
- * replaced, custom changes to its files included.
+ * rollback can bring back the exact folder a Manage update replaced, custom
+ * changes to its files included.
  *
- * Before an update or rollback job replaces a plugin or theme, the version on
- * disk is packed into a ZIP under a random name and encrypted at once, in
+ * Before an update job replaces a plugin or theme, the version on disk is
+ * packed into a ZIP under a random name and encrypted at once, in
  * chunks, with libsodium's secretstream (XChaCha20-Poly1305, authenticated);
  * the plaintext ZIP is deleted as soon as the encrypted file is complete, and
  * on every way out of the job. Old code is never left on disk as files the web
@@ -34,7 +34,9 @@ namespace Scanfully\Manage;
  * over 150 MB, less than 1 GB free on the disk, or a PHP without its native
  * sodium extension or ZipArchive keeps no backup: the job notes why in its
  * log and goes on, as a backup never fails a job. The Scanfully plugin
- * itself, WordPress core and translations are never backed up.
+ * itself, WordPress core and translations are never backed up, and a
+ * rollback keeps no backup of the newer version it replaces: rollbacks only
+ * go to older versions, so no job could put it back.
  *
  * A rollback from a backup decrypts it to a temporary ZIP next to it (never
  * in wp-content/upgrade, which WordPress empties before it unpacks a
@@ -101,9 +103,10 @@ final class Backups {
 	 * its own, the PHP has no native sodium or no ZipArchive, the folder
 	 * cannot be written, the plugin's or theme's folder is over 150 MB, the
 	 * backup alone would not fit in 500 MB, the disk has less than 1 GB free,
-	 * or packing or encrypting failed.
+	 * packing or encrypting failed, or the job is a rollback, which keeps no
+	 * backup of the newer version it replaces.
 	 */
-	public const REASONS = [ 'not_supported', 'no_sodium', 'no_zip', 'not_writable', 'too_large', 'cap', 'low_disk', 'failed' ];
+	public const REASONS = [ 'not_supported', 'no_sodium', 'no_zip', 'not_writable', 'too_large', 'cap', 'low_disk', 'failed', 'rollback' ];
 
 	/**
 	 * What the encrypted file starts with: a name and the format's version.
@@ -219,6 +222,33 @@ final class Backups {
 			'kept'    => false,
 			'version' => $version,
 			'reason'  => $reason,
+		];
+	}
+
+	/**
+	 * Keep no backup of a plugin or theme a rollback replaces with an older
+	 * version: no job could put the newer version back. What the job leaves
+	 * is settled when it ends, as after an update: a backup the rollback read
+	 * goes once the rollback succeeded.
+	 *
+	 * @param string   $kind      plugin or theme.
+	 * @param string   $slug      The plugin's folder or the theme's stylesheet.
+	 * @param string   $version   The version on disk.
+	 * @param JobRun   $run       The run.
+	 * @param callable $installed Answers the version on disk at the end of the job, '' when it is gone.
+	 *
+	 * @return array{kept: bool, version: string, reason: string} The result's backup field.
+	 */
+	public static function skip_rollback( string $kind, string $slug, string $version, JobRun $run, callable $installed ): array {
+		if ( 1 === preg_match( self::SLUG, $slug ) ) {
+			self::settle_on_exit( $kind, $slug, $run, $installed );
+		}
+		$run->log( sprintf( 'Scanfully kept no backup of version %1$s of the %2$s: %3$s.', $version, 'plugin' === $kind ? 'plugin' : 'theme', self::words( 'rollback', $kind, '' ) ) );
+
+		return [
+			'kept'    => false,
+			'version' => $version,
+			'reason'  => 'rollback',
 		];
 	}
 
@@ -1368,6 +1398,8 @@ final class Backups {
 				return sprintf( 'it does not fit in the %d MB the backups on the site may take', (int) ( self::MAX_TOTAL / 1024 / 1024 ) );
 			case 'low_disk':
 				return sprintf( 'the disk has less than %d GB free', (int) ( self::MIN_FREE / 1024 / 1024 / 1024 ) );
+			case 'rollback':
+				return 'a rollback keeps no backup of the newer version it replaces, as rollbacks only go to older versions';
 			default:
 				return '' === $detail ? 'packing or encrypting it failed' : 'packing or encrypting it failed: ' . rtrim( Failure::clean( $detail ), '.' );
 		}

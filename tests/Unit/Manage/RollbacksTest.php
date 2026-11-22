@@ -453,14 +453,21 @@ final class RollbacksTest extends SiteTestCase {
 		$this->assertFileDoesNotExist( $package, 'removed when the job ends' );
 		$this->assertSame( 'backup', $result['source'] );
 		$this->assertSame( '1.6.7', $result['new_version'] );
-		$this->assertTrue( $result['backup']['kept'], 'the version it replaced is backed up too' );
-		$this->assertSame( '1.7.0', $result['backup']['version'] );
-		$this->assertSame( [ '1.6.7', '1.7.0' ], $this->backups(), 'both while the job runs' );
+		$this->assertSame(
+			[
+				'kept'    => false,
+				'version' => '1.7.0',
+				'reason'  => 'rollback',
+			],
+			$result['backup'],
+			'no backup of the newer version: no job could put it back'
+		);
+		$this->assertSame( [ '1.6.7' ], $this->backups(), 'the backup read stays while the job runs' );
 
 		$this->run->clean();
-		$this->assertSame( [ '1.7.0' ], $this->backups(), 'the copy rolled back to is in place; the version before can be brought back' );
+		$this->assertSame( [], $this->backups(), 'the copy rolled back to is in place' );
 		$folder = WP_CONTENT_DIR . '/scanfully-backups/' . $this->site_options[ Backups::INDEX_OPTION ]['folder'];
-		$this->assertCount( 4, array_diff( (array) scandir( $folder ), [ '.', '..' ] ), 'the guard files and one backup, no decrypted ZIP' );
+		$this->assertCount( 3, array_diff( (array) scandir( $folder ), [ '.', '..' ] ), 'the guard files only: no backup, no decrypted ZIP' );
 	}
 
 	/**
@@ -530,30 +537,37 @@ final class RollbacksTest extends SiteTestCase {
 	 * @requires extension sodium
 	 * @requires extension zip
 	 */
-	public function test_the_version_a_rollback_replaces_is_backed_up_wordpress_org_or_not(): void {
+	public function test_a_rollback_from_wordpress_org_keeps_no_backup_and_an_old_backup_of_the_version_it_puts_back_goes(): void {
+		$this->backed_up( '1.6.7', '1.7.0' );
+
 		$result = Rollbacks::plugin( $this->params(), static function (): void {}, $this->run );
 
 		$this->assertSame( 'downloads.wordpress.org', $result['source'] );
-		$this->assertTrue( $result['backup']['kept'] );
-		$this->assertSame( '1.7.0', $result['backup']['version'], 'the exact copy that was on the site' );
-		$this->run->clean();
-		$this->assertSame( [ '1.7.0' ], $this->backups() );
-	}
-
-	public function test_a_rollback_goes_on_when_no_backup_can_be_kept(): void {
-		Backups::$extensions = static fn( string $name ): bool => 'sodium' !== $name;
-
-		$result = Rollbacks::plugin( $this->params(), static function (): void {}, $this->run );
-
-		$this->assertSame( '1.6.7', $result['new_version'] );
 		$this->assertSame(
 			[
 				'kept'    => false,
 				'version' => '1.7.0',
-				'reason'  => 'no_sodium',
+				'reason'  => 'rollback',
 			],
 			$result['backup']
 		);
+		$this->assertContains( 'Scanfully kept no backup of version 1.7.0 of the plugin: a rollback keeps no backup of the newer version it replaces, as rollbacks only go to older versions.', $this->run->log_lines() );
+		$this->run->clean();
+		$this->assertSame( [], $this->backups(), 'version 1.6.7 is live on disk again' );
+	}
+
+	/**
+	 * @requires extension sodium
+	 * @requires extension zip
+	 */
+	public function test_a_failed_rollback_from_wordpress_org_leaves_the_backups_as_they_were(): void {
+		$this->backed_up( '1.6.7', '1.7.0' );
+		$this->rollback = static fn() => new \WP_Error( 'incompatible_php_required_version', 'The package could not be installed.', 'The PHP version on your server is 7.4, however the uploaded plugin requires 8.1.' );
+
+		$this->failure( fn() => Rollbacks::plugin( $this->params(), static function (): void {}, $this->run ) );
+		$this->run->clean();
+
+		$this->assertSame( [ '1.6.7' ], $this->backups() );
 	}
 
 	public function test_malformed_params_are_refused(): void {
