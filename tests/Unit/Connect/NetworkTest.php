@@ -392,6 +392,111 @@ final class NetworkTest extends TestCase {
 		$this->assertArrayNotHasKey( 'scanfully_connect_refresh_token', $this->site_options );
 	}
 
+	/**
+	 * Render the notice of an unconfirmed disconnect, as the settings page
+	 * does.
+	 *
+	 * @return string
+	 */
+	private function revoke_notice(): string {
+		Functions\when( 'esc_html_e' )->alias(
+			static function ( string $text ): void {
+				echo htmlspecialchars( $text, ENT_QUOTES ); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Test double of esc_html_e().
+			}
+		);
+		ob_start();
+		Controller::print_revoke_unconfirmed_notice();
+		return (string) ob_get_clean();
+	}
+
+	/**
+	 * Answers of a disconnect neither revoke route confirms: the connect
+	 * route refuses the expired access token, the OAuth server is down or
+	 * refuses the refresh token, or neither answers.
+	 *
+	 * @return array<string, array{int|null, int|null}>
+	 */
+	public function unconfirmed_revokes(): array {
+		return [
+			'refused, server error' => [ 401, 503 ],
+			'refused, refused'      => [ 401, 400 ],
+			'no answer at all'      => [ null, null ],
+		];
+	}
+
+	/**
+	 * @dataProvider unconfirmed_revokes
+	 *
+	 * @param int|null $connect The connect route's answer, or null for none.
+	 * @param int|null $oauth   The OAuth server's answer, or null for none.
+	 */
+	public function test_a_disconnect_scanfully_did_not_confirm_leaves_a_notice_on_the_settings_page( ?int $connect, ?int $oauth ): void {
+		$this->connected( true, 'network-1' );
+		$this->site_options['scanfully_connect_refresh_token'] = 'sfy_srt_network-1';
+		$this->network_admin                                   = true;
+		Functions\when( 'wp_remote_post' )->alias(
+			function ( string $url, array $args ) use ( $connect, $oauth ) {
+				$this->posts[] = [ $url, $args ];
+				$code          = false !== strpos( $url, '/connect/revoke' ) ? $connect : $oauth;
+				return null === $code ? new \WP_Error( 'http_request_failed', 'cURL error 28: Operation timed out' ) : [ $code, '' ];
+			}
+		);
+		Functions\when( 'wp_remote_retrieve_response_code' )->alias( static fn( $response ) => is_array( $response ) ? $response[0] : '' );
+		$_GET = [
+			'scanfully-disconnect'       => '1',
+			'scanfully-disconnect-nonce' => 'n',
+		];
+
+		$this->assertStringStartsWith( 'redirect: https://scanfully.com/wp-admin/network/settings.php?page=scanfully', $this->request() );
+		$this->assertCount( 2, $this->posts, 'both revoke routes were tried' );
+		$this->assertArrayNotHasKey( 'scanfully_connect_is_connected', $this->site_options, 'the network forgot its connection all the same' );
+
+		$notice = $this->revoke_notice();
+		$this->assertStringContainsString( 'Scanfully did not confirm that it ended the connection', $notice );
+		$this->assertStringContainsString( 'scanfully-connect-notice-error', $notice );
+		$this->assertSame( '', $this->revoke_notice(), 'shown once' );
+	}
+
+	public function test_a_disconnect_scanfully_confirmed_leaves_no_notice(): void {
+		$this->connected( false, 'site-1' );
+		$this->network_admin = false;
+		$this->caps          = [ 'manage_options' ];
+		Functions\when( 'wp_remote_post' )->alias(
+			function ( string $url, array $args ) {
+				$this->posts[] = [ $url, $args ];
+				return [ 204, '' ];
+			}
+		);
+		$_GET = [
+			'scanfully-disconnect'       => '1',
+			'scanfully-disconnect-nonce' => 'n',
+		];
+
+		$this->assertStringStartsWith( 'redirect: https://scanfully.com/wp-admin/options-general.php?page=scanfully', $this->request() );
+		$this->assertSame( [ 'https://api.scanfully.com/v1/sites/site-1/connect/revoke' ], $this->urls() );
+		$this->assertSame( '', $this->revoke_notice() );
+		$this->assertSame( [], array_filter( array_keys( $this->transients ), static fn( string $key ): bool => 0 === strpos( $key, Controller::REVOKE_UNCONFIRMED_TRANSIENT ) ) );
+	}
+
+	public function test_a_disconnect_without_a_connection_leaves_no_notice(): void {
+		$this->network_admin = false;
+		$this->caps          = [ 'manage_options' ];
+		$_GET                = [
+			'scanfully-disconnect'       => '1',
+			'scanfully-disconnect-nonce' => 'n',
+		];
+
+		$this->assertStringStartsWith( 'redirect:', $this->request() );
+		$this->assertSame( [], $this->posts, 'nothing to revoke' );
+		$this->assertSame( '', $this->revoke_notice() );
+	}
+
+	public function test_the_settings_page_shows_the_notice_of_an_unconfirmed_disconnect(): void {
+		Controller::setup();
+
+		$this->assertNotFalse( has_action( 'scanfully_connect_notices', [ Controller::class, 'print_revoke_unconfirmed_notice' ] ) );
+	}
+
 	public function test_a_copy_of_the_network_reports_no_deactivation(): void {
 		$this->connected( true, 'network-1' );
 		$this->site_options['scanfully_connect_address'] = hash( 'sha256', 'scanfully.com' );

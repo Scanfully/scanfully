@@ -38,6 +38,21 @@ final class InstallsTest extends SiteTestCase {
 	private int $status = 200;
 
 	/**
+	 * The answers of the next downloads, in turn, before $status and $body
+	 * take over: a status and the bytes served.
+	 *
+	 * @var array<int, array{0: int, 1: string}>
+	 */
+	private array $answers = [];
+
+	/**
+	 * The pauses before a download was tried again, in seconds.
+	 *
+	 * @var int[]
+	 */
+	private array $pauses = [];
+
+	/**
 	 * The downloads: URL and arguments.
 	 *
 	 * @var array<int, array{0: string, 1: array}>
@@ -64,12 +79,16 @@ final class InstallsTest extends SiteTestCase {
 		);
 		Functions\when( 'wp_remote_get' )->alias(
 			function ( string $url, array $args ) {
-				$this->downloads[] = [ $url, $args ];
-				file_put_contents( $args['filename'], $this->body );
-				return [ 'response' => [ 'code' => $this->status ] ];
+				$this->downloads[]  = [ $url, $args ];
+				[ $status, $body ] = array_shift( $this->answers ) ?? [ $this->status, $this->body ];
+				file_put_contents( $args['filename'], $body );
+				return [ 'response' => [ 'code' => $status ] ];
 			}
 		);
 		Functions\when( 'wp_remote_retrieve_response_code' )->alias( static fn( $response ) => $response['response']['code'] ?? '' );
+		Package::$pause = function ( int $seconds ): void {
+			$this->pauses[] = $seconds;
+		};
 		$this->wporg = static function ( string $kind, array $args ) {
 			if ( 'akismet' !== $args['slug'] && 'blocksy' !== $args['slug'] ) {
 				return new \WP_Error( $kind . 's_api_failed', ucfirst( $kind ) . ' not found.' );
@@ -105,6 +124,11 @@ final class InstallsTest extends SiteTestCase {
 			}
 			return true;
 		};
+	}
+
+	protected function tearDown(): void {
+		Package::$pause = null;
+		parent::tearDown();
 	}
 
 	private function with_package( string $sha256, string $url = 'https://api.scanfully.com/v1/manage/packages/' . self::JOB . '?token=SECRET' ): JobRun {
@@ -287,6 +311,34 @@ final class InstallsTest extends SiteTestCase {
 
 		$this->assertSame( 'package', $e->error_class() );
 		$this->assertStringContainsString( 'evil.test', $e->getMessage() );
+		$this->assertSame( [], $this->installs );
+	}
+
+	public function test_a_wordpress_org_package_over_plain_http_is_never_installed(): void {
+		$this->wporg = static fn( string $kind, array $args ) => (object) [
+			'version'       => '5.3.1',
+			'download_link' => "http://downloads.wordpress.org/$kind/{$args['slug']}.5.3.1.zip",
+			'versions'      => [
+				'5.2.0' => "HTTP://downloads.wordpress.org/$kind/{$args['slug']}.5.2.0.zip",
+			],
+		];
+
+		$plugin = $this->failure( fn() => Installs::plugin( [ 'slug' => 'akismet' ], static function (): void {}, $this->run ) );
+		$theme  = $this->failure(
+			fn() => Installs::theme(
+				[
+					'slug'    => 'blocksy',
+					'version' => '5.2.0',
+				],
+				static function (): void {},
+				$this->run
+			)
+		);
+
+		foreach ( [ $plugin, $theme ] as $e ) {
+			$this->assertSame( 'package', $e->error_class() );
+			$this->assertStringContainsString( 'over plain HTTP instead of HTTPS', $e->getMessage() );
+		}
 		$this->assertSame( [], $this->installs );
 	}
 
@@ -659,6 +711,109 @@ final class InstallsTest extends SiteTestCase {
 		$this->assertSame( 'package', $e->error_class() );
 		$this->assertStringContainsString( 'HTTP 410', $e->getMessage() );
 		$this->assertFileDoesNotExist( $this->temp_files[0] );
+	}
+
+	/**
+	 * Server errors of a download.
+	 *
+	 * @return array<string, array{int}>
+	 */
+	public function server_errors(): array {
+		return [
+			'HTTP 500' => [ 500 ],
+			'HTTP 502' => [ 502 ],
+			'HTTP 503' => [ 503 ],
+		];
+	}
+
+	/**
+	 * @dataProvider server_errors
+	 *
+	 * @param int $status The server error of the first try.
+	 */
+	public function test_a_download_that_answers_a_server_error_is_tried_once_more_after_a_pause( int $status ): void {
+		$this->answers = [ [ $status, 'Internal Server Error' ] ];
+
+		$result = Installs::plugin_upload( $this->upload_params(), static function (): void {}, $this->with_package( hash( 'sha256', $this->body ) ) );
+
+		$this->assertCount( 2, $this->downloads, 'tried twice' );
+		$this->assertSame( $this->downloads[0], $this->downloads[1], 'the same download, to the same file' );
+		$this->assertSame( [ 2 ], $this->pauses );
+		$this->assertSame( [ [ 'plugin', $this->temp_files[0] ] ], $this->installs, 'installed from the second try' );
+		$this->assertSame( 'uploaded', $result['slug'] );
+		$this->assertContains( sprintf( 'The download of the upload answered HTTP %d: Scanfully tried it once more.', $status ), $this->run->log_lines() );
+		$this->assertFileDoesNotExist( $this->temp_files[0] );
+	}
+
+	public function test_a_download_that_answers_a_server_error_twice_fails_as_package_and_leaves_no_file(): void {
+		$this->answers = [ [ 503, '' ], [ 500, '' ] ];
+
+		$e = $this->failure( fn() => Installs::plugin_upload( $this->upload_params(), static function (): void {}, $this->with_package( hash( 'sha256', $this->body ) ) ) );
+
+		$this->assertSame( 'package', $e->error_class() );
+		$this->assertStringContainsString( 'HTTP 500 on its second try', $e->getMessage() );
+		$this->assertCount( 2, $this->downloads, 'never a third try' );
+		$this->assertSame( [], $this->installs );
+		$this->assertFileDoesNotExist( $this->temp_files[0] );
+	}
+
+	public function test_the_second_try_of_a_download_is_still_checked_against_its_sha256(): void {
+		$this->answers = [ [ 500, '' ], [ 200, 'not the upload Scanfully checked' ] ];
+
+		$e = $this->failure( fn() => Installs::plugin_upload( $this->upload_params(), static function (): void {}, $this->with_package( hash( 'sha256', $this->body ) ) ) );
+
+		$this->assertSame( 'package', $e->error_class() );
+		$this->assertSame( 'The downloaded upload does not match the SHA-256 checksum Scanfully gave for it, so nothing was unpacked or installed.', $e->getMessage() );
+		$this->assertCount( 2, $this->downloads );
+		$this->assertSame( [], $this->installs );
+		$this->assertFileDoesNotExist( $this->temp_files[0] );
+	}
+
+	/**
+	 * Answers a download is never tried again after.
+	 *
+	 * @return array<string, array{int}>
+	 */
+	public function client_errors(): array {
+		return [
+			'HTTP 400' => [ 400 ],
+			'HTTP 403' => [ 403 ],
+			'HTTP 404' => [ 404 ],
+			'HTTP 409' => [ 409 ],
+			'HTTP 410' => [ 410 ],
+			'HTTP 429' => [ 429 ],
+		];
+	}
+
+	/**
+	 * @dataProvider client_errors
+	 *
+	 * @param int $status The answer: the download was used, expired or is unknown.
+	 */
+	public function test_a_download_refused_with_a_4xx_is_never_tried_again( int $status ): void {
+		$this->status = $status;
+
+		$e = $this->failure( fn() => Installs::plugin_upload( $this->upload_params(), static function (): void {}, $this->with_package( hash( 'sha256', $this->body ) ) ) );
+
+		$this->assertSame( 'package', $e->error_class() );
+		$this->assertStringContainsString( sprintf( 'HTTP %d.', $status ), $e->getMessage() );
+		$this->assertCount( 1, $this->downloads );
+		$this->assertSame( [], $this->pauses );
+	}
+
+	public function test_a_download_that_breaks_off_is_never_tried_again(): void {
+		Functions\when( 'wp_remote_get' )->alias(
+			function ( string $url, array $args ) {
+				$this->downloads[] = [ $url, $args ];
+				return new \WP_Error( 'http_request_failed', 'cURL error 56: Recv failure: Connection reset by peer' );
+			}
+		);
+
+		$e = $this->failure( fn() => Installs::plugin_upload( $this->upload_params(), static function (): void {}, $this->with_package( hash( 'sha256', $this->body ) ) ) );
+
+		$this->assertSame( 'package', $e->error_class() );
+		$this->assertCount( 1, $this->downloads, 'the download may be spent' );
+		$this->assertSame( [], $this->pauses );
 	}
 
 	public function test_an_upload_without_its_download_installs_nothing(): void {

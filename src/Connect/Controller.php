@@ -19,12 +19,20 @@ class Controller {
 	public const DATE_FORMAT = 'Y-m-d H:i:s';
 
 	/**
+	 * Transient, before the user's id, set when a disconnect could not
+	 * confirm that Scanfully ended the connection, until the settings page
+	 * showed the user so.
+	 */
+	public const REVOKE_UNCONFIRMED_TRANSIENT = 'scanfully_revoke_unconfirmed_';
+
+	/**
 	 * Set up the connect controller
 	 *
 	 * @return void
 	 */
 	public static function setup(): void {
 		add_action( 'admin_init', [ self::class, 'catch_connect_requests' ] );
+		add_action( 'scanfully_connect_notices', [ self::class, 'print_revoke_unconfirmed_notice' ] );
 	}
 
 	/**
@@ -151,9 +159,11 @@ class Controller {
 		}
 
 		// make the API forget the tokens before the site does; not from a
-		// copy of the site, whose tokens are the original site's.
-		if ( ! Address::moved() ) {
-			self::revoke_tokens();
+		// copy of the site, whose tokens are the original site's. When the
+		// API confirms neither revoke, the settings page says so, as the
+		// connection may still work in Scanfully.
+		if ( ! Address::moved() && '' !== OptionsController::get_option( 'site_id' ) && ! self::revoke_tokens() ) {
+			set_transient( self::revoke_unconfirmed_key(), 1, DAY_IN_SECONDS );
 		}
 
 		// remove all options / settings.
@@ -162,6 +172,37 @@ class Controller {
 		// redirect to base connect page.
 		wp_redirect( Page::get_page_url() );
 		exit;
+	}
+
+	/**
+	 * On the settings page, once, after a disconnect of the current user
+	 * that Scanfully did not confirm: the site forgot the connection, but it
+	 * may still work in Scanfully until a new connection of the site, or the
+	 * site's disconnect in Scanfully, ends it. Removed only when shown, so an
+	 * admin request in between does not use it up.
+	 *
+	 * @return void
+	 */
+	public static function print_revoke_unconfirmed_notice(): void {
+		$key = self::revoke_unconfirmed_key();
+		if ( false === get_transient( $key ) ) {
+			return;
+		}
+		delete_transient( $key );
+		?>
+		<div class="scanfully-connect-notice scanfully-connect-notice-error">
+			<p><?php esc_html_e( 'The site is disconnected, but Scanfully did not confirm that it ended the connection, for example because Scanfully could not be reached, so the old connection may still work there. Connecting the site again ends it. If you are done with Scanfully on this site, also disconnect the site in your Scanfully dashboard, under Site settings.', 'scanfully' ); ?></p>
+		</div>
+		<?php
+	}
+
+	/**
+	 * The transient key of an unconfirmed disconnect of the current user.
+	 *
+	 * @return string
+	 */
+	private static function revoke_unconfirmed_key(): string {
+		return self::REVOKE_UNCONFIRMED_TRANSIENT . get_current_user_id();
 	}
 
 	/**

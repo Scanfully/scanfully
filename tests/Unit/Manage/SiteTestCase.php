@@ -53,9 +53,10 @@ abstract class SiteTestCase extends TestCase {
 	public array $active = [];
 
 	/**
-	 * The options: stylesheet and template.
+	 * The options: stylesheet and template, and active_plugins when a test
+	 * sets it.
 	 *
-	 * @var array<string, string>
+	 * @var array<string, string|string[]>
 	 */
 	public array $options = [];
 

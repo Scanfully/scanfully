@@ -742,6 +742,154 @@ final class UpdatesTest extends TestCase {
 		$this->assertSame( [], $this->activated, 'not switched on with files of an unknown version' );
 	}
 
+	/**
+	 * A version WordPress offers and the version the plugin's files say
+	 * after the update, written differently for one release.
+	 *
+	 * @return array<string, array{string, string}>
+	 */
+	public function one_release_written_two_ways(): array {
+		return [
+			'offer without the zero part' => [ '1.1', '1.1.0' ],
+			'files without the zero part' => [ '1.1.0', '1.1' ],
+			'offer with a v'              => [ 'v1.1', '1.1' ],
+		];
+	}
+
+	/**
+	 * @dataProvider one_release_written_two_ways
+	 *
+	 * @param string $offered The version offered.
+	 * @param string $files   The version the files say after the update.
+	 */
+	public function test_an_active_plugin_whose_files_write_the_offered_version_another_way_is_switched_on_again( string $offered, string $files ): void {
+		$this->offer_plugin( $offered );
+		$this->active['hello-fixture/hello-fixture.php'] = true;
+		$this->upgrade = function ( string $kind, UpgraderSkin $skin, $file ) use ( $files ): bool {
+			$this->active[ $file ] = false;
+			$this->write_plugin( 'hello-fixture', $files );
+			return true;
+		};
+
+		$result = Updates::plugin( [ 'slug' => 'hello-fixture' ], static function (): void {}, $this->job_run() );
+
+		$this->assertSame( [ 'hello-fixture/hello-fixture.php' ], $this->activated, 'switched on again, as it was active' );
+		$this->assertSame( $files, $result['new_version'] );
+	}
+
+	public function test_a_theme_whose_files_write_the_offered_version_another_way_is_updated(): void {
+		$this->transients['update_themes'] = (object) [
+			'response' => [
+				'fixture-theme' => [
+					'new_version' => '2.1.0',
+					'package'     => 'https://downloads.wordpress.org/theme/fixture-theme.2.1.0.zip',
+				],
+			],
+		];
+		$this->upgrade = function (): bool {
+			$this->write_theme( 'fixture-theme', '2.1' );
+			return true;
+		};
+
+		$result = Updates::theme( [ 'stylesheet' => 'fixture-theme' ], static function (): void {}, $this->job_run() );
+
+		$this->assertSame( '2.1', $result['new_version'] );
+	}
+
+	public function test_a_version_asked_for_that_the_files_write_another_way_changes_nothing(): void {
+		$result = Updates::plugin(
+			[
+				'slug'           => 'hello-fixture',
+				'target_version' => '1.0',
+			],
+			static function (): void {},
+			$this->job_run()
+		);
+
+		$this->assertSame( [], $this->upgrades->getArrayCopy() );
+		$this->assertSame( '1.0.0', $result['new_version'] );
+		$this->assertStringContainsString( 'nothing to do', $result['log'][0] );
+	}
+
+	public function test_an_older_version_offered_is_never_installed(): void {
+		$this->offer_plugin( '0.9.5' );
+		$this->transients['update_themes'] = (object) [
+			'response' => [
+				'fixture-theme' => [
+					'new_version' => '1.9',
+					'package'     => 'https://example.com/fixture-theme-1.9.zip',
+				],
+			],
+		];
+
+		$plugin = $this->failure( fn() => Updates::plugin( [ 'slug' => 'hello-fixture' ], static function (): void {}, $this->job_run() ) );
+		$theme  = $this->failure( fn() => Updates::theme( [ 'stylesheet' => 'fixture-theme' ], static function (): void {}, $this->job_run() ) );
+
+		$this->assertSame( 'not_available', $plugin->error_class() );
+		$this->assertSame( 'WordPress offers version 0.9.5 of the plugin, older than the installed 1.0.0: Scanfully never installs an older version.', $plugin->getMessage() );
+		$this->assertSame( '1.0.0', $plugin->result()['new_version'] );
+		$this->assertSame( 'not_available', $theme->error_class() );
+		$this->assertSame( 'WordPress offers version 1.9 of the theme, older than the installed 2.0: Scanfully never installs an older version.', $theme->getMessage() );
+		$this->assertSame( [], $this->upgrades->getArrayCopy(), 'no upgrader ran' );
+		$this->assertSame( '1.0.0', $this->plugin_version( 'hello-fixture' ) );
+	}
+
+	public function test_an_older_version_asked_for_is_never_installed(): void {
+		$this->offer_plugin( '0.9.5' );
+
+		$e = $this->failure(
+			fn() => Updates::plugin(
+				[
+					'slug'           => 'hello-fixture',
+					'target_version' => '0.9.5',
+				],
+				static function (): void {},
+				$this->job_run()
+			)
+		);
+
+		$this->assertSame( 'not_available', $e->error_class() );
+		$this->assertSame( 'The plugin is at version 1.0.0, newer than 0.9.5: Scanfully never installs an older version.', $e->getMessage() );
+		$this->assertSame( [], $this->upgrades->getArrayCopy() );
+
+		$e = $this->failure(
+			fn() => Updates::theme(
+				[
+					'stylesheet'     => 'fixture-theme',
+					'target_version' => '1.0',
+				],
+				static function (): void {},
+				$this->job_run()
+			)
+		);
+		$this->assertSame( 'not_available', $e->error_class() );
+		$this->assertSame( [], $this->upgrades->getArrayCopy() );
+	}
+
+	public function test_an_offer_of_the_installed_release_changes_nothing(): void {
+		$this->offer_plugin( '1.0' );
+
+		$result = Updates::plugin( [ 'slug' => 'hello-fixture' ], static function (): void {}, $this->job_run() );
+
+		$this->assertSame( [], $this->upgrades->getArrayCopy(), 'never reinstalled' );
+		$this->assertSame( '1.0.0', $result['previous_version'] );
+		$this->assertSame( '1.0.0', $result['new_version'] );
+		$this->assertStringContainsString( 'nothing to do', $result['log'][0] );
+	}
+
+	public function test_a_release_is_installed_over_its_own_beta(): void {
+		$this->write_plugin( 'hello-fixture', '1.0.0-beta2' );
+		$this->offer_plugin( '1.0.0' );
+		$this->upgrade = function (): bool {
+			$this->write_plugin( 'hello-fixture', '1.0.0' );
+			return true;
+		};
+
+		$result = Updates::plugin( [ 'slug' => 'hello-fixture' ], static function (): void {}, $this->job_run() );
+
+		$this->assertSame( '1.0.0', $result['new_version'], 'a release is newer than its beta' );
+	}
+
 	public function test_a_theme_is_updated(): void {
 		$this->transients['update_themes'] = (object) [
 			'response' => [
@@ -824,6 +972,18 @@ final class UpdatesTest extends TestCase {
 		$this->assertSame( '7.1.4', $result['new_version'] );
 		$this->assertSame( [ 'installed' => '7.1.4' ], $result['inventory']['core'], 'the inventory reads the new version file' );
 		$this->assertCount( 1, $result['activity_event_ids'] );
+	}
+
+	public function test_a_wordpress_update_whose_version_file_writes_the_offer_another_way_is_done(): void {
+		$this->core_offers = [ self::core_offer( '7.2.0', 'upgrade' ) ];
+		$this->upgrade     = function (): string {
+			$this->write_core( '7.2' );
+			return '7.2.0';
+		};
+
+		$result = Updates::core( [ 'target' => 'latest' ], static function (): void {}, $this->job_run() );
+
+		$this->assertSame( '7.2', $result['new_version'] );
 	}
 
 	public function test_wordpress_with_no_newer_release_in_its_line_is_not_available(): void {

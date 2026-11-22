@@ -43,27 +43,23 @@ final class DeletesTest extends SiteTestCase {
 		$this->assertDirectoryExists( WP_PLUGIN_DIR . '/hello-fixture' );
 	}
 
-	public function test_on_a_network_a_plugin_or_theme_another_site_uses_is_not_deleted(): void {
+	/**
+	 * A network of sites 1 (this one), 2 and 3, whose options a delete reads
+	 * straight from each site's table.
+	 *
+	 * @param array<int, array<string, string>> $blog_options The options of the other sites, by id; changes count.
+	 * @param-out array<int, array<string, string>> $blog_options
+	 *
+	 * @return object|null The $wpdb before, to put back.
+	 */
+	private function network( array &$blog_options ) {
 		Functions\when( 'is_multisite' )->justReturn( true );
 		Functions\when( 'is_plugin_active_for_network' )->justReturn( false );
 		Functions\when( 'get_current_blog_id' )->justReturn( 1 );
 		Functions\when( 'get_sites' )->justReturn( [ 1, 2, 3 ] );
 		Functions\when( 'get_home_url' )->alias( static fn( int $site ): string => 'https://scanfully.com/site-' . $site );
 		Functions\when( 'maybe_unserialize' )->alias( static fn( $value ) => is_string( $value ) && 0 === strpos( $value, 'a:' ) ? unserialize( $value ) : $value ); // phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.serialize_unserialize -- Test double of maybe_unserialize().
-		$blog_options = [
-			2 => [
-			'active_plugins' => serialize( [] ),
-			'stylesheet' => 'twentytwentyfour',
-			'template' => 'twentytwentyfour',
-				], // phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.serialize_serialize -- As WordPress stores it.
-			3 => [
-			'active_plugins' => serialize( [ 'hello-fixture/hello-fixture.php' ] ),
-			'stylesheet' => 'blocksy-child',
-			'template' => 'blocksy',
-			], // phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.serialize_serialize -- As WordPress stores it.
-		];
-		$beats = 0;
-		$before = $GLOBALS['wpdb'] ?? null;
+		$before          = $GLOBALS['wpdb'] ?? null;
 		$GLOBALS['wpdb'] = new class( $blog_options ) {
 			/**
 			 * The options of each site, by id.
@@ -79,6 +75,12 @@ final class DeletesTest extends SiteTestCase {
 			 */
 			private int $site = 0;
 
+			/**
+			 * Constructor.
+			 *
+			 * @param array<int, array<string, string>> $sites The options of each site, by id.
+			 * @param-out array<int, array<string, string>> $sites
+			 */
 			public function __construct( array &$sites ) {
 				$this->sites = &$sites;
 			}
@@ -99,7 +101,26 @@ final class DeletesTest extends SiteTestCase {
 				return $rows;
 			}
 		};
-		$beat = static function () use ( &$beats ): void {
+
+		return $before;
+	}
+
+	public function test_on_a_network_a_plugin_or_theme_another_site_uses_is_not_deleted(): void {
+		$blog_options = [
+			2 => [
+			'active_plugins' => serialize( [] ),
+			'stylesheet' => 'twentytwentyfour',
+			'template' => 'twentytwentyfour',
+				], // phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.serialize_serialize -- As WordPress stores it.
+			3 => [
+			'active_plugins' => serialize( [ 'hello-fixture/hello-fixture.php' ] ),
+			'stylesheet' => 'blocksy-child',
+			'template' => 'blocksy',
+			], // phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.serialize_serialize -- As WordPress stores it.
+		];
+		$beats  = 0;
+		$before = $this->network( $blog_options );
+		$beat   = static function () use ( &$beats ): void {
 			++$beats;
 		};
 
@@ -123,6 +144,100 @@ final class DeletesTest extends SiteTestCase {
 		} finally {
 			$GLOBALS['wpdb'] = $before;
 		}
+	}
+
+	/**
+	 * List another plugin file in the hello-fixture folder, after the
+	 * plugin's own file, and put it on disk.
+	 *
+	 * @param string $file The plugin file, relative to the plugins folder.
+	 */
+	private function another_plugin_file( string $file ): void {
+		file_put_contents( WP_PLUGIN_DIR . '/' . $file, "<?php\n/**\n * Plugin Name: Add-on\n * Version: 1.0\n */\n" );
+		Functions\when( 'get_plugins' )->alias( fn() => $this->plugins() + [ $file => [ 'Name' => 'Add-on' ] ] );
+	}
+
+	public function test_a_plugin_whose_folder_holds_another_plugin_that_is_on_is_not_deleted(): void {
+		$this->another_plugin_file( 'hello-fixture/addon.php' );
+		$this->active['hello-fixture/addon.php'] = true;
+
+		$e = $this->failure( fn() => Deletes::plugin( [ 'slug' => 'hello-fixture' ], static function (): void {}, $this->run ) );
+
+		$this->assertSame( 'plugin_active', $e->error_class() );
+		$this->assertStringContainsString( 'hello-fixture/addon.php, which is switched on', $e->getMessage() );
+		$this->assertFileExists( WP_PLUGIN_DIR . '/hello-fixture/addon.php' );
+
+		// Switched off: the folder goes, with both plugins.
+		unset( $this->active['hello-fixture/addon.php'] );
+		Deletes::plugin( [ 'slug' => 'hello-fixture' ], static function (): void {}, $this->run );
+		$this->assertDirectoryDoesNotExist( WP_PLUGIN_DIR . '/hello-fixture' );
+	}
+
+	public function test_a_plugin_whose_folder_holds_a_plugin_on_for_the_network_is_not_deleted(): void {
+		$this->another_plugin_file( 'hello-fixture/addon.php' );
+		Functions\when( 'is_multisite' )->justReturn( true );
+		Functions\when( 'is_plugin_active_for_network' )->alias( static fn( string $file ): bool => 'hello-fixture/addon.php' === $file );
+
+		$e = $this->failure( fn() => Deletes::plugin( [ 'slug' => 'hello-fixture' ], static function (): void {}, $this->run ) );
+
+		$this->assertSame( 'plugin_active', $e->error_class() );
+		$this->assertDirectoryExists( WP_PLUGIN_DIR . '/hello-fixture' );
+	}
+
+	public function test_a_plugin_whose_folder_holds_an_active_file_wordpress_does_not_list_is_not_deleted(): void {
+		$this->options['active_plugins'] = [ 'other/other.php', 'hello-fixture/includes/loader.php' ];
+
+		$e = $this->failure( fn() => Deletes::plugin( [ 'slug' => 'hello-fixture' ], static function (): void {}, $this->run ) );
+
+		$this->assertSame( 'plugin_active', $e->error_class() );
+		$this->assertStringContainsString( 'hello-fixture/includes/loader.php', $e->getMessage() );
+		$this->assertDirectoryExists( WP_PLUGIN_DIR . '/hello-fixture' );
+	}
+
+	public function test_another_folder_that_starts_with_the_same_name_does_not_count(): void {
+		$this->options['active_plugins'] = [ 'hello-fixture-pro/hello-fixture-pro.php' ];
+
+		Deletes::plugin( [ 'slug' => 'hello-fixture' ], static function (): void {}, $this->run );
+
+		$this->assertDirectoryDoesNotExist( WP_PLUGIN_DIR . '/hello-fixture' );
+	}
+
+	public function test_on_a_network_a_plugin_whose_folder_holds_a_plugin_another_site_uses_is_not_deleted(): void {
+		$this->another_plugin_file( 'hello-fixture/addon.php' );
+		$blog_options = [
+			2 => [ 'active_plugins' => serialize( [ 'hello-fixture/addon.php' ] ) ], // phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.serialize_serialize -- As WordPress stores it.
+		];
+		$before       = $this->network( $blog_options );
+
+		try {
+			$e = $this->failure( fn() => Deletes::plugin( [ 'slug' => 'hello-fixture' ], static function (): void {}, $this->run ) );
+			$this->assertSame( 'plugin_active', $e->error_class() );
+			$this->assertStringContainsString( 'https://scanfully.com/site-2', $e->getMessage() );
+			$this->assertDirectoryExists( WP_PLUGIN_DIR . '/hello-fixture' );
+		} finally {
+			$GLOBALS['wpdb'] = $before;
+		}
+	}
+
+	public function test_a_slug_two_plugins_share_deletes_neither(): void {
+		Functions\when( 'get_plugins' )->alias( fn() => $this->plugins() + [ 'hello-fixture.php' => [ 'Name' => 'Hello, single file' ] ] );
+
+		$e = $this->failure( fn() => Deletes::plugin( [ 'slug' => 'hello-fixture' ], static function (): void {}, $this->run ) );
+
+		$this->assertSame( 'not_supported', $e->error_class() );
+		$this->assertStringContainsString( 'hello-fixture/hello-fixture.php and hello-fixture.php', $e->getMessage() );
+		$this->assertDirectoryExists( WP_PLUGIN_DIR . '/hello-fixture' );
+	}
+
+	public function test_a_folder_that_holds_the_scanfully_plugin_is_never_deleted(): void {
+		// WordPress lists the folder's other plugin first, so the slug finds it.
+		file_put_contents( WP_PLUGIN_DIR . '/scanfully/aaa-addon.php', "<?php\n/**\n * Plugin Name: Add-on\n * Version: 1.0\n */\n" );
+		Functions\when( 'get_plugins' )->alias( fn() => [ 'scanfully/aaa-addon.php' => [ 'Name' => 'Add-on' ] ] + $this->plugins() );
+
+		$e = $this->failure( fn() => Deletes::plugin( [ 'slug' => 'scanfully' ], static function (): void {}, $this->run ) );
+
+		$this->assertSame( 'not_supported', $e->error_class() );
+		$this->assertDirectoryExists( WP_PLUGIN_DIR . '/scanfully' );
 	}
 
 	public function test_the_scanfully_plugin_is_never_deleted(): void {

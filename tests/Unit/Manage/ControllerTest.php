@@ -281,6 +281,7 @@ final class ControllerTest extends TestCase {
 
 	protected function tearDown(): void {
 		unset( $GLOBALS['wpdb'] );
+		RunLock::$process   = null;
 		Updates::$upgraders = null;
 		Inventory::$source  = null;
 		if ( is_file( ABSPATH . '.maintenance' ) ) {
@@ -781,6 +782,41 @@ final class ControllerTest extends TestCase {
 		$this->assertSame( 'failed', $sent[0]['state'] );
 		$this->assertSame( 'fatal', $sent[0]['error']['class'] );
 		$this->assertSame( gmdate( 'c', $started ), $sent[0]['started_at'] );
+	}
+
+	public function test_a_run_that_never_ended_leaves_a_lock_that_still_runs_and_releases_one_that_expired(): void {
+		$started = time() - 25 * MINUTE_IN_SECONDS;
+		$row     = (string) json_encode(
+			[
+				'state'      => Ledger::RUNNING,
+				'at'         => $started,
+				'started_at' => $started,
+			]
+		);
+		$this->db->add( Ledger::PREFIX . self::JOB, $row );
+		$live = (string) json_encode(
+			[
+				'owner'   => self::JOB,
+				'process' => 'gone-quiet',
+				'until'   => time() + 60,
+			]
+		);
+		$this->db->add( RunLock::OPTION, $live );
+		$this->result_taken();
+
+		Controller::run_job( self::JOB );
+		$this->assertSame( $live, $this->db->rows[ RunLock::OPTION ] ?? null, 'its process may still run' );
+
+		$this->db->rows[ Ledger::PREFIX . self::JOB ] = $row;
+		$this->db->rows[ RunLock::OPTION ]            = (string) json_encode(
+			[
+				'owner'   => self::JOB,
+				'process' => 'gone-quiet',
+				'until'   => time() - 60,
+			]
+		);
+		Controller::run_job( self::JOB );
+		$this->assertArrayNotHasKey( RunLock::OPTION, $this->db->rows );
 	}
 
 	public function test_a_stopped_self_update_reports_what_its_update_guard_did(): void {
@@ -2174,6 +2210,39 @@ final class ControllerTest extends TestCase {
 		$this->assertSame( self::JOB, $held['owner'] ?? '' );
 		$this->assertSame( $exp, $held['until'] ?? 0, 'the end of the lease, below the stale threshold' );
 		$this->assertArrayNotHasKey( RunLock::OPTION, $this->db->rows, 'released after the run' );
+	}
+
+	public function test_a_second_run_of_a_job_that_read_it_before_the_first_started_leaves_the_first_its_lock(): void {
+		$this->jobs( [ self::ping() ] );
+		$this->result_taken();
+		Controller::pull();
+		$scheduled = $this->db->rows[ Ledger::PREFIX . self::JOB ];
+		$during    = null;
+		Functions\when( 'wp_remote_post' )->alias(
+			function ( string $url, array $args ) use ( $scheduled, &$during ) {
+				if ( null === $during && false !== strpos( $url, '/heartbeat' ) ) {
+					// The first run holds the lock and runs. A second action
+					// of the job, in another process, read the job as
+					// scheduled before the first one moved it to running.
+					RunLock::$process = 'second';
+					$this->db->reads_once[ Ledger::PREFIX . self::JOB ] = $scheduled;
+					Controller::run_job( self::JOB );
+					RunLock::$process = 'first';
+					$during           = $this->db->rows[ RunLock::OPTION ] ?? '';
+				}
+				return $this->answer( 'POST', $url, isset( $args['body'] ) ? json_decode( (string) $args['body'], true ) : null );
+			}
+		);
+
+		RunLock::$process = 'first';
+		$this->run_pending();
+
+		$held = json_decode( (string) $during, true );
+		$this->assertSame( self::JOB, $held['owner'] ?? '', 'the first run still holds the lock' );
+		$this->assertSame( 'first', $held['process'] ?? '' );
+		$this->assertCount( 1, $this->sent( 'POST', '/manage/jobs/' . self::JOB . '/heartbeat' ), 'the second run never started' );
+		$this->assertCount( 1, $this->sent( 'POST', '/manage/jobs/' . self::JOB . '/result' ) );
+		$this->assertArrayNotHasKey( RunLock::OPTION, $this->db->rows, 'released by the first run when it ended' );
 	}
 
 	public function test_a_job_changed_in_the_ledger_after_the_pull_is_refused(): void {
