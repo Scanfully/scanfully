@@ -413,6 +413,26 @@ final class RunnerTest extends TestCase {
 		$this->assertSame( [ 'e1e1e1e1-1111-4111-8111-111111111111' ], $fields['activity_event_ids'] );
 	}
 
+	public function test_the_backup_field_is_kept_when_a_result_is_cut_to_size(): void {
+		$result = [
+			'previous_version' => '1.0.0',
+			'new_version'      => '1.1.0',
+			'backup'           => [
+				'kept'    => true,
+				'version' => '1.0.0',
+				'size'    => 1234,
+				'until'   => '2026-12-06T10:00:00+00:00',
+			],
+			'other'            => str_repeat( 'x', Runner::MAX_RESULT_BYTES ),
+		];
+
+		$fit = Runner::fit( $result );
+
+		$this->assertSame( $result['backup'], $fit['backup'] );
+		$this->assertArrayNotHasKey( 'other', $fit );
+		$this->assertSame( $result['backup'], Runner::minimal( [ 'result' => $result ] )['result']['backup'] );
+	}
+
 	public function test_a_result_that_fits_is_left_as_it_is(): void {
 		$result = [
 			'new_version' => '2.0',

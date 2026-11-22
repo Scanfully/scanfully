@@ -42,13 +42,13 @@ final class CapabilitiesTest extends TestCase {
 		Functions\when( 'get_users' )->justReturn( [] );
 		// A site that is not connected, unless a test connects it.
 		Functions\when( 'get_option' )->justReturn( false );
-		if ( ! defined( 'WP_CONTENT_DIR' ) ) {
-			define( 'WP_CONTENT_DIR', sys_get_temp_dir() . '/scanfully-capabilities-content' );
-		}
 		$GLOBALS['wp_version'] = '7.1.3';
+		// PHP has native sodium and ZipArchive, as most do.
+		\Scanfully\Manage\Backups::$extensions = static fn(): bool => true;
 	}
 
 	protected function tear_down(): void {
+		\Scanfully\Manage\Backups::$extensions = null;
 		unset( $GLOBALS['scanfully_test_action_scheduler'], $GLOBALS['wp_version'] );
 		$this->remove( $this->dir );
 		parent::tear_down();
@@ -93,6 +93,10 @@ final class CapabilitiesTest extends TestCase {
 					'themes'       => false,
 					'translations' => false,
 					'core'         => false,
+				],
+				'backups' => [
+					'available' => true,
+					'reason'    => null,
 				],
 			],
 			array_diff_key( Capabilities::get(), [ 'mu_plugin_writable' => true ] )

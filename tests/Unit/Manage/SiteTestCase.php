@@ -11,6 +11,7 @@ namespace Scanfully\Tests\Unit\Manage;
 
 use Brain\Monkey\Functions;
 use Scanfully\Manage\Action;
+use Scanfully\Manage\Backups;
 use Scanfully\Manage\Inventory;
 use Scanfully\Manage\JobFailed;
 use Scanfully\Manage\JobRun;
@@ -142,6 +143,21 @@ abstract class SiteTestCase extends TestCase {
 	 */
 	public array $theme_errors = [];
 
+	/**
+	 * The site options: the automatic update lists, the noted copies, and
+	 * the backups' index and key.
+	 *
+	 * @var array<string, mixed>
+	 */
+	public array $site_options = [];
+
+	/**
+	 * The site options add_site_option() stored, in turn.
+	 *
+	 * @var string[]
+	 */
+	public array $added = [];
+
 	protected function setUp(): void {
 		parent::setUp();
 		$this->made_content = ! is_dir( ABSPATH . 'wp-content' );
@@ -249,16 +265,48 @@ abstract class SiteTestCase extends TestCase {
 		Functions\when( 'wp_generate_uuid4' )->alias( fn() => 'e1e1e1e1-1111-4111-8111-' . bin2hex( random_bytes( 6 ) ) );
 		Functions\when( 'wp_delete_file' )->alias(
 			static function ( string $file ): void {
-				if ( is_file( $file ) ) {
+				if ( is_file( $file ) || is_link( $file ) ) {
 					unlink( $file );
 				}
 			}
 		);
+		Functions\when( 'get_site_option' )->alias( fn( string $name, $default = false ) => $this->site_options[ $name ] ?? $default );
+		Functions\when( 'add_site_option' )->alias(
+			function ( string $name, $value ): bool {
+				if ( array_key_exists( $name, $this->site_options ) ) {
+					return false;
+				}
+				$this->site_options[ $name ] = $value;
+				$this->added[]               = $name;
+				return true;
+			}
+		);
+		Functions\when( 'update_site_option' )->alias(
+			function ( string $name, $value ): bool {
+				$this->site_options[ $name ] = $value;
+				return true;
+			}
+		);
+		Functions\when( 'delete_site_option' )->alias(
+			function ( string $name ): bool {
+				unset( $this->site_options[ $name ] );
+				return true;
+			}
+		);
+		Functions\when( 'wp_mkdir_p' )->alias( static fn( string $dir ): bool => is_dir( $dir ) || mkdir( $dir, 0777, true ) );
+		Functions\when( 'wp_is_writable' )->alias( 'is_writable' );
+		// The disk of the fixtures may be fuller than a site's.
+		Backups::$free_space = static fn(): float => 100.0 * 1024 * 1024 * 1024;
 	}
 
 	protected function tearDown(): void {
-		Action::$upgraders = null;
-		Inventory::$source = null;
+		Action::$upgraders    = null;
+		Inventory::$source    = null;
+		Backups::$free_space  = null;
+		Backups::$extensions  = null;
+		Backups::$chunk       = null;
+		// The backups a test kept, and what this process noted of them.
+		Backups::remove_all();
 		foreach ( $this->made_plugins as $slug ) {
 			$this->remove( WP_PLUGIN_DIR . '/' . $slug );
 		}
@@ -296,6 +344,9 @@ abstract class SiteTestCase extends TestCase {
 	public function write_plugin( string $slug, string $version ): void {
 		if ( ! is_dir( WP_PLUGIN_DIR . '/' . $slug ) ) {
 			mkdir( WP_PLUGIN_DIR . '/' . $slug );
+		}
+		// Also a folder an interrupted run left: it is listed and removed.
+		if ( ! in_array( $slug, $this->made_plugins, true ) ) {
 			$this->made_plugins[] = $slug;
 		}
 		file_put_contents( WP_PLUGIN_DIR . "/$slug/$slug.php", "<?php\n/**\n * Plugin Name: Fixture $slug\n * Version: $version\n */\n" );

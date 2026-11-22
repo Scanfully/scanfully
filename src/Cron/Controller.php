@@ -62,6 +62,12 @@ class Controller {
 	public const ACTION_SEND_PHP_ERRORS = \Scanfully\Errors\Reporter::ACTION;
 
 	/**
+	 * Hook: remove expired backups of plugins and themes, and files a cut
+	 * off Scanfully Manage job left in their folder (recurring daily).
+	 */
+	public const ACTION_CLEANUP_BACKUPS = 'scanfully_manage_cleanup_backups';
+
+	/**
 	 * Args marker for debounced (single) site health runs, to distinguish them
 	 * from the recurring schedule so each can be managed independently.
 	 */
@@ -97,6 +103,7 @@ class Controller {
 		add_action( self::ACTION_SEND_FAILED_LOGINS, [ self::class, 'send_failed_logins' ] );
 		add_action( self::ACTION_CHECK_MU_PLUGINS, [ self::class, 'check_mu_plugins' ] );
 		add_action( self::ACTION_SEND_PHP_ERRORS, [ self::class, 'send_php_errors' ] );
+		add_action( self::ACTION_CLEANUP_BACKUPS, [ \Scanfully\Manage\Backups::class, 'cleanup' ] );
 
 		// Register hooks that trigger a debounced site health sync.
 		self::register_health_sync_hooks();
@@ -233,6 +240,12 @@ class Controller {
 		// A few minutes past every hour, apart from the failed logins.
 		if ( ! as_has_scheduled_action( self::ACTION_SEND_PHP_ERRORS, [], self::AS_GROUP ) ) {
 			as_schedule_recurring_action( ( intdiv( time(), HOUR_IN_SECONDS ) + 1 ) * HOUR_IN_SECONDS + 8 * MINUTE_IN_SECONDS, HOUR_IN_SECONDS, self::ACTION_SEND_PHP_ERRORS, [], self::AS_GROUP, true );
+		}
+
+		// The backups of a multisite network are the network's: its main
+		// site cleans them up.
+		if ( ( ! is_multisite() || is_main_site() ) && ! as_has_scheduled_action( self::ACTION_CLEANUP_BACKUPS, [], self::AS_GROUP ) ) {
+			as_schedule_recurring_action( time() + HOUR_IN_SECONDS, DAY_IN_SECONDS, self::ACTION_CLEANUP_BACKUPS, [], self::AS_GROUP, true );
 		}
 	}
 

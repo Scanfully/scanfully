@@ -121,6 +121,8 @@ class Controller {
 		add_action( 'action_scheduler_init', [ self::class, 'maybe_sync_clock' ] );
 		add_action( 'scanfully_grant_stored', [ self::class, 'sync_clock' ] );
 		add_action( 'scanfully_options_cleared', [ self::class, 'clear' ] );
+		// Backups are only of use through Scanfully Manage.
+		add_action( 'scanfully_options_cleared', [ Backups::class, 'disconnected' ] );
 	}
 
 	/**

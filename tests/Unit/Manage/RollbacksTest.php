@@ -10,7 +10,9 @@
 namespace Scanfully\Tests\Unit\Manage;
 
 use Brain\Monkey\Functions;
+use Scanfully\Manage\Backups;
 use Scanfully\Manage\JobFailed;
+use Scanfully\Manage\JobRun;
 use Scanfully\Manage\OwnUpdate;
 use Scanfully\Manage\Package;
 use Scanfully\Manage\RollbackUpgrade;
@@ -24,6 +26,7 @@ use Scanfully\Manage\TempBackup;
  * @covers \Scanfully\Manage\OwnUpdate
  * @covers \Scanfully\Manage\Action
  * @covers \Scanfully\Manage\RollbackUpgrade
+ * @covers \Scanfully\Manage\Backups
  */
 final class RollbacksTest extends SiteTestCase {
 
@@ -37,13 +40,6 @@ final class RollbacksTest extends SiteTestCase {
 			'line'    => 9,
 		],
 	];
-
-	/**
-	 * The site options: the automatic update lists and the noted copies.
-	 *
-	 * @var array<string, mixed>
-	 */
-	public array $site_options = [];
 
 	/**
 	 * The answers of the site checks, in turn; ok when none is left.
@@ -114,19 +110,6 @@ final class RollbacksTest extends SiteTestCase {
 					mkdir( dirname( $to ), 0777, true );
 				}
 				return rename( $from, $to );
-			}
-		);
-		Functions\when( 'get_site_option' )->alias( fn( string $name, $default = false ) => $this->site_options[ $name ] ?? $default );
-		Functions\when( 'update_site_option' )->alias(
-			function ( string $name, $value ): bool {
-				$this->site_options[ $name ] = $value;
-				return true;
-			}
-		);
-		Functions\when( 'delete_site_option' )->alias(
-			function ( string $name ): bool {
-				unset( $this->site_options[ $name ] );
-				return true;
 			}
 		);
 		Functions\when( 'activate_plugin' )->alias(
@@ -420,12 +403,171 @@ final class RollbacksTest extends SiteTestCase {
 		$this->assertSame( 'gone', $e->result()['slug'] );
 	}
 
-	public function test_a_rollback_from_a_backup_on_the_site_is_not_supported_yet(): void {
+	/**
+	 * Keep a backup of the plugin at a version, as an update job does before
+	 * it replaces it, and end that job with the version after.
+	 *
+	 * @param string $version The version backed up.
+	 * @param string $after   The version in place when the job ends.
+	 */
+	private function backed_up( string $version, string $after ): void {
+		$this->write_plugin( 'classic-editor', $version );
+		file_put_contents( WP_PLUGIN_DIR . '/classic-editor/custom.php', "<?php\n// Edited on this site, version $version.\n" );
+		$run = new JobRun( self::JOB, null, $this->tmp . '/.maintenance' );
+		Backups::keep( 'plugin', 'classic-editor', $version, WP_PLUGIN_DIR . '/classic-editor', $run, fn(): string => $this->version_of( 'classic-editor' ) );
+		$this->write_plugin( 'classic-editor', $after );
+		unlink( WP_PLUGIN_DIR . '/classic-editor/custom.php' );
+		$run->clean();
+	}
+
+	/**
+	 * The versions of the plugin's backups on the site.
+	 *
+	 * @return string[]
+	 */
+	private function backups(): array {
+		return array_column( $this->site_options[ Backups::INDEX_OPTION ]['backups'] ?? [], 'version' );
+	}
+
+	/**
+	 * @requires extension sodium
+	 * @requires extension zip
+	 */
+	public function test_a_plugin_is_rolled_back_to_the_exact_copy_the_site_kept(): void {
+		$this->backed_up( '1.6.7', '1.7.0' );
+		$this->rollback = function ( string $kind, string $item, string $package, FakeInstaller $upgrader, array $args ): bool {
+			// What WordPress unpacks: the decrypted ZIP of the copy kept.
+			$zip = new \ZipArchive();
+			$this->assertTrue( $zip->open( $package ) );
+			$this->assertStringContainsString( 'Version: 1.6.7', (string) $zip->getFromName( 'classic-editor/classic-editor.php' ) );
+			$this->assertSame( "<?php\n// Edited on this site, version 1.6.7.\n", $zip->getFromName( 'classic-editor/custom.php' ), 'with its custom edits' );
+			$zip->close();
+			$this->replace( $kind, $item, (string) $args['version'] );
+			return true;
+		};
+
+		$result = Rollbacks::plugin( $this->params( [ 'source' => 'backup' ] ), static function (): void {}, $this->run );
+
+		$package = $this->rollbacks[0][2];
+		$this->assertMatchesRegularExpression( '#/scanfully-backups/[0-9a-f]{32}/[0-9a-f]{64}\.zip$#', $package, 'a temporary ZIP beside the backups, never in a folder the web server serves' );
+		$this->assertFileDoesNotExist( $package, 'removed when the job ends' );
+		$this->assertSame( 'backup', $result['source'] );
+		$this->assertSame( '1.6.7', $result['new_version'] );
+		$this->assertSame(
+			[
+				'kept'    => false,
+				'version' => '1.7.0',
+				'reason'  => 'rollback',
+			],
+			$result['backup'],
+			'no backup of the newer version: no job could put it back'
+		);
+		$this->assertSame( [ '1.6.7' ], $this->backups(), 'the backup read stays while the job runs' );
+
+		$this->run->clean();
+		$this->assertSame( [], $this->backups(), 'the copy rolled back to is in place' );
+		$folder = WP_CONTENT_DIR . '/scanfully-backups/' . $this->site_options[ Backups::INDEX_OPTION ]['folder'];
+		$this->assertCount( 3, array_diff( (array) scandir( $folder ), [ '.', '..' ] ), 'the guard files only: no backup, no decrypted ZIP' );
+	}
+
+	/**
+	 * @requires extension sodium
+	 * @requires extension zip
+	 */
+	public function test_a_failed_rollback_from_a_backup_keeps_that_backup(): void {
+		$this->backed_up( '1.6.7', '1.7.0' );
+		$this->rollback = static fn() => new \WP_Error( 'incompatible_php_required_version', 'The package could not be installed.', 'The PHP version on your server is 7.4, however the uploaded plugin requires 8.1.' );
+
 		$e = $this->failure( fn() => Rollbacks::plugin( $this->params( [ 'source' => 'backup' ] ), static function (): void {}, $this->run ) );
+		$this->run->clean();
 
 		$this->assertSame( 'not_supported', $e->error_class() );
+		$this->assertFileDoesNotExist( $this->rollbacks[0][2] );
+		$this->assertSame( '1.7.0', $this->version_of( 'classic-editor' ) );
+		$this->assertSame( [ '1.6.7' ], $this->backups(), 'kept for another try' );
+		$this->assertSame( '1.7.0', $e->result()['backup']['version'] );
+	}
+
+	public function test_a_rollback_from_a_backup_the_site_does_not_keep_is_not_available(): void {
+		$e = $this->failure( fn() => Rollbacks::plugin( $this->params( [ 'source' => 'backup' ] ), static function (): void {}, $this->run ) );
+
+		$this->assertSame( 'not_available', $e->error_class() );
+		$this->assertSame( 'The site keeps no backup of version 1.6.7 of the plugin, so Scanfully did not roll it back from one.', $e->getMessage() );
 		$this->assertSame( 'backup', $e->result()['source'] );
 		$this->assertSame( [], $this->rollbacks );
+		$this->assertSame( '1.7.0', $this->version_of( 'classic-editor' ) );
+	}
+
+	/**
+	 * @requires extension sodium
+	 * @requires extension zip
+	 */
+	public function test_a_rollback_from_a_changed_backup_fails_as_package_before_anything_changes(): void {
+		$this->backed_up( '1.6.7', '1.7.0' );
+		$index = $this->site_options[ Backups::INDEX_OPTION ];
+		$file  = WP_CONTENT_DIR . '/scanfully-backups/' . $index['folder'] . '/' . $index['backups'][0]['file'];
+		file_put_contents( $file, substr( (string) file_get_contents( $file ), 0, -1 ) . 'x' );
+
+		$e = $this->failure( fn() => Rollbacks::plugin( $this->params( [ 'source' => 'backup' ] ), static function (): void {}, $this->run ) );
+
+		$this->assertSame( 'package', $e->error_class() );
+		$this->assertSame( [], $this->rollbacks );
+		$this->assertSame( '1.7.0', $this->version_of( 'classic-editor' ) );
+	}
+
+	/**
+	 * @requires extension sodium
+	 * @requires extension zip
+	 */
+	public function test_a_theme_is_rolled_back_from_its_backup(): void {
+		$this->write_theme( 'blocksy', '2.0.0' );
+		$run = new JobRun( self::JOB, null, $this->tmp . '/.maintenance' );
+		Backups::keep( 'theme', 'blocksy', '2.0.0', $this->tmp . '/themes/blocksy', $run, fn(): string => $this->theme_version_of( 'blocksy' ) );
+		$this->write_theme( 'blocksy', '2.1.0' );
+		$run->clean();
+
+		$result = Rollbacks::theme( $this->theme_params( [ 'source' => 'backup' ] ), static function (): void {}, $this->run );
+
+		$this->assertSame( 'backup', $result['source'] );
+		$this->assertSame( '2.0.0', $result['new_version'] );
+		$this->assertSame( '2.1.0', $result['backup']['version'] );
+	}
+
+	/**
+	 * @requires extension sodium
+	 * @requires extension zip
+	 */
+	public function test_a_rollback_from_wordpress_org_keeps_no_backup_and_an_old_backup_of_the_version_it_puts_back_goes(): void {
+		$this->backed_up( '1.6.7', '1.7.0' );
+
+		$result = Rollbacks::plugin( $this->params(), static function (): void {}, $this->run );
+
+		$this->assertSame( 'downloads.wordpress.org', $result['source'] );
+		$this->assertSame(
+			[
+				'kept'    => false,
+				'version' => '1.7.0',
+				'reason'  => 'rollback',
+			],
+			$result['backup']
+		);
+		$this->assertContains( 'Scanfully kept no backup of version 1.7.0 of the plugin: a rollback keeps no backup of the newer version it replaces, as rollbacks only go to older versions.', $this->run->log_lines() );
+		$this->run->clean();
+		$this->assertSame( [], $this->backups(), 'version 1.6.7 is live on disk again' );
+	}
+
+	/**
+	 * @requires extension sodium
+	 * @requires extension zip
+	 */
+	public function test_a_failed_rollback_from_wordpress_org_leaves_the_backups_as_they_were(): void {
+		$this->backed_up( '1.6.7', '1.7.0' );
+		$this->rollback = static fn() => new \WP_Error( 'incompatible_php_required_version', 'The package could not be installed.', 'The PHP version on your server is 7.4, however the uploaded plugin requires 8.1.' );
+
+		$this->failure( fn() => Rollbacks::plugin( $this->params(), static function (): void {}, $this->run ) );
+		$this->run->clean();
+
+		$this->assertSame( [ '1.6.7' ], $this->backups() );
 	}
 
 	public function test_malformed_params_are_refused(): void {
@@ -784,6 +926,26 @@ final class RollbacksTest extends SiteTestCase {
 			foreach ( $entries as $entry ) {
 				$this->remove( $upgrade . '/' . $entry );
 			}
+			if ( $made_upgrade ) {
+				$this->remove( $upgrade );
+			}
+		}
+	}
+
+	public function test_what_wordpress_unpacked_from_a_backup_leaves_the_upgrade_folder(): void {
+		$upgrade      = rtrim( (string) WP_CONTENT_DIR, '/\\' ) . '/upgrade';
+		$made_upgrade = ! is_dir( $upgrade );
+		$name         = str_repeat( 'a1', 32 );
+		$tracking     = new TrackingUpgrader();
+		try {
+			$before = $tracking->start( 'classic-editor', '1.6.7' );
+			// WordPress unpacks a local ZIP to a folder named after it.
+			mkdir( $upgrade . '/' . $name . '/classic-editor', 0777, true );
+			$tracking->end( $before, WP_CONTENT_DIR . '/scanfully-backups/' . str_repeat( 'b', 32 ) . '/' . $name . '.zip' );
+
+			$this->assertDirectoryDoesNotExist( $upgrade . '/' . $name, 'no unpacked old code stays behind' );
+		} finally {
+			$this->remove( $upgrade . '/' . $name );
 			if ( $made_upgrade ) {
 				$this->remove( $upgrade );
 			}

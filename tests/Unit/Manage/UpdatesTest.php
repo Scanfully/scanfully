@@ -9,6 +9,7 @@
 namespace Scanfully\Tests\Unit\Manage;
 
 use Brain\Monkey\Functions;
+use Scanfully\Manage\Backups;
 use Scanfully\Manage\Inventory;
 use Scanfully\Manage\JobFailed;
 use Scanfully\Manage\JobRun;
@@ -225,6 +226,17 @@ final class UpdatesTest extends TestCase {
 				return true;
 			}
 		);
+		Functions\when( 'add_site_option' )->alias(
+			function ( string $name, $value ): bool {
+				if ( array_key_exists( $name, $this->site_options ) ) {
+					return false;
+				}
+				$this->site_options[ $name ] = $value;
+				return true;
+			}
+		);
+		// The disk of the fixtures may be fuller than a site's.
+		Backups::$free_space = static fn(): float => 100.0 * 1024 * 1024 * 1024;
 		Functions\when( 'wp_mkdir_p' )->alias( static fn( string $dir ): bool => is_dir( $dir ) || mkdir( $dir, 0777, true ) );
 		Functions\when( 'wp_is_writable' )->alias( 'is_writable' );
 		Functions\when( 'wp_delete_file' )->alias(
@@ -245,6 +257,9 @@ final class UpdatesTest extends TestCase {
 		OwnUpdate::$restorer   = null;
 		UpdateGuard::$dir      = null;
 		UpdateGuard::$on_shutdown = null;
+		Backups::remove_all();
+		Backups::$free_space = null;
+		Backups::$extensions = null;
 		if ( null !== $this->loader ) {
 			spl_autoload_unregister( $this->loader );
 		}
@@ -376,7 +391,90 @@ final class UpdatesTest extends TestCase {
 		$this->assertCount( 1, $result['activity_event_ids'] );
 		$this->assertStringNotContainsString( 'SECRET', implode( ' ', $result['log'] ) );
 		$this->assertSame( 'Downloading update from https://downloads.wordpress.org/…/hello-fixture.zip…', $result['log'][0] );
-		$this->assertSame( 'Scanfully switched the plugin on again after the update, as it was active before.', $run->log_lines()[0] );
+		$this->assertContains( 'Scanfully switched the plugin on again after the update, as it was active before.', $run->log_lines() );
+	}
+
+	/**
+	 * @requires extension sodium
+	 * @requires extension zip
+	 */
+	public function test_a_plugin_update_keeps_an_encrypted_backup_of_the_version_it_replaces(): void {
+		$this->offer_plugin( '1.1.0' );
+		$this->upgrade = function (): bool {
+			$this->write_plugin( 'hello-fixture', '1.1.0' );
+			return true;
+		};
+		$run = $this->job_run();
+
+		$result = Updates::plugin( [ 'slug' => 'hello-fixture' ], static function (): void {}, $run );
+		$run->clean();
+
+		$this->assertTrue( $result['backup']['kept'] );
+		$this->assertSame( '1.0.0', $result['backup']['version'], 'the version the update replaced, from wordpress.org or not' );
+		$index = $this->site_options[ Backups::INDEX_OPTION ];
+		$this->assertSame( [ 'plugin', 'hello-fixture', '1.0.0' ], [ $index['backups'][0]['kind'], $index['backups'][0]['slug'], $index['backups'][0]['version'] ] );
+		$this->assertStringContainsString( 'Scanfully kept an encrypted backup of version 1.0.0 of the plugin', implode( ' ', $result['log'] ?? [] ) . implode( ' ', $run->log_lines() ) );
+	}
+
+	/**
+	 * @requires extension sodium
+	 * @requires extension zip
+	 */
+	public function test_a_failed_update_still_says_which_version_it_backed_up(): void {
+		$this->offer_plugin( '1.1.0' );
+		$this->upgrade = static fn() => new \WP_Error( 'copy_failed', 'Could not copy file.' );
+		$run           = $this->job_run();
+
+		$e = $this->failure( fn() => Updates::plugin( [ 'slug' => 'hello-fixture' ], static function (): void {}, $run ) );
+		$run->clean();
+
+		$this->assertSame( '1.0.0', $e->result()['backup']['version'] );
+		$this->assertSame( [], $this->site_options[ Backups::INDEX_OPTION ]['backups'], 'that version is still in place: no backup of it stays' );
+	}
+
+	/**
+	 * @requires extension sodium
+	 * @requires extension zip
+	 */
+	public function test_a_theme_update_keeps_a_backup_of_the_version_it_replaces(): void {
+		$this->transients['update_themes'] = (object) [
+			'response' => [
+				'fixture-theme' => [
+					'new_version' => '2.1',
+					'package'     => 'https://downloads.wordpress.org/theme/fixture-theme.2.1.zip',
+				],
+			],
+		];
+		$this->upgrade = function (): bool {
+			$this->write_theme( 'fixture-theme', '2.1' );
+			return true;
+		};
+
+		$result = Updates::theme( [ 'stylesheet' => 'fixture-theme' ], static function (): void {}, $this->job_run() );
+
+		$this->assertTrue( $result['backup']['kept'] );
+		$this->assertSame( '2.0', $result['backup']['version'] );
+	}
+
+	public function test_an_update_goes_on_when_no_backup_can_be_kept(): void {
+		Backups::$extensions = static fn( string $name ): bool => 'zip' !== $name;
+		$this->offer_plugin( '1.1.0' );
+		$this->upgrade = function (): bool {
+			$this->write_plugin( 'hello-fixture', '1.1.0' );
+			return true;
+		};
+
+		$result = Updates::plugin( [ 'slug' => 'hello-fixture' ], static function (): void {}, $this->job_run() );
+
+		$this->assertSame( '1.1.0', $result['new_version'] );
+		$this->assertSame(
+			[
+				'kept'    => false,
+				'version' => '1.0.0',
+				'reason'  => 'no_zip',
+			],
+			$result['backup']
+		);
 	}
 
 	public function test_a_plugin_with_no_target_takes_the_newest_version_offered(): void {
@@ -492,6 +590,8 @@ final class UpdatesTest extends TestCase {
 		$this->assertFileDoesNotExist( UpdateGuard::path(), 'the guard goes after an update that stands' );
 		$this->assertArrayNotHasKey( UpdateGuard::OPTION, $this->site_options );
 		$this->assertContains( 'The site loads with the new version of Scanfully.', $run->log_lines() );
+		$this->assertArrayNotHasKey( 'backup', $result, 'the Scanfully plugin itself is never backed up' );
+		$this->assertArrayNotHasKey( Backups::INDEX_OPTION, $this->site_options );
 	}
 
 	public function test_scanfully_puts_the_version_before_back_when_the_new_one_stops_with_a_php_error(): void {
