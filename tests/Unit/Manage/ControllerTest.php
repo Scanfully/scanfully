@@ -680,7 +680,8 @@ final class ControllerTest extends TestCase {
 	public function test_a_job_s_result_asks_for_a_report_outside_the_window_of_the_api_s_syncs(): void {
 		// The API asked for a sync a minute ago: its window holds for five
 		// minutes, and this trigger neither waits for it nor uses it up.
-		$this->transients['scanfully_sync_last_run'] = time() - 60;
+		$last                                        = time() - 60;
+		$this->transients['scanfully_sync_last_run'] = $last;
 		$this->jobs( [ array_merge( self::ping( [ 'sub' => 'frobnicate' ] ), [ 'action' => 'frobnicate' ] ) ] );
 		$this->answers[ 'POST /manage/jobs/' . self::JOB . '/result' ] = [
 			'code' => 200,
@@ -695,7 +696,7 @@ final class ControllerTest extends TestCase {
 		$this->assertSame( Ledger::REPORTED, Ledger::get( self::JOB )['state'] ?? '' );
 		$this->assertTrue( $this->pending( \Scanfully\Cron\Controller::ACTION_SYNC_SITE_HEALTH ), 'the site reports after the result' );
 		$this->assertCount( $dispatched + 1, $GLOBALS['scanfully_test_action_scheduler']['dispatched'], 'and the queue runner starts now' );
-		$this->assertSame( time() - 60, $this->transients['scanfully_sync_last_run'], 'the window of the API\'s syncs is left as it was' );
+		$this->assertSame( $last, $this->transients['scanfully_sync_last_run'], 'the window of the API\'s syncs is left as it was' );
 	}
 
 	public function test_a_ping_asks_for_no_report(): void {
