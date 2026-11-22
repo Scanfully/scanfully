@@ -26,8 +26,9 @@ use Scanfully\Main;
  * known at that point.
  *
  * A version already installed is not an error: the job's goal holds, and the
- * result says nothing changed. Versions compare as releases, so 5.2 is
- * 5.2.0.
+ * result says nothing changed. An older version than the installed one is
+ * never installed, whether the job asks for it or WordPress offers it: the
+ * job fails as not_available. Versions compare as releases, so 5.2 is 5.2.0.
  *
  * The Scanfully plugin updates itself the same way, with what OwnUpdate
  * adds: never through a symbolic link, with every class of the plugin
@@ -71,8 +72,9 @@ final class Updates extends Action {
 			OwnUpdate::check( $file );
 		}
 		$previous = self::plugin_version( $file );
-		if ( '' !== $target && self::same_version( $previous, $target ) ) {
-			return self::partial( $previous, $previous, [ sprintf( 'The plugin is at version %s already: nothing to do.', $previous ) ], $run, $started );
+		$current  = self::against_installed( $target, $previous, false, $run, $started, 'the plugin' );
+		if ( null !== $current ) {
+			return $current;
 		}
 
 		if ( function_exists( 'wp_clean_plugins_cache' ) ) {
@@ -86,6 +88,10 @@ final class Updates extends Action {
 			// Scanfully queues an update only when one was offered: none now
 			// means it went, or WordPress's update check could not be reached.
 			throw new JobFailed( 'not_available', sprintf( 'WordPress offers no newer version of the plugin than %s right now, or its update check could not be reached.', $previous ), self::partial( $previous, $previous, [], $run, $started ) );
+		}
+		$current = self::against_installed( $offered, $previous, true, $run, $started, 'the plugin' );
+		if ( null !== $current ) {
+			return $current;
 		}
 
 		// The upgrader switches an active plugin off for the update outside
@@ -181,8 +187,9 @@ final class Updates extends Action {
 		if ( '' === $previous ) {
 			throw new JobFailed( 'not_available', sprintf( 'The theme "%s" is not installed on the site.', $stylesheet ) );
 		}
-		if ( '' !== $target && self::same_version( $previous, $target ) ) {
-			return self::partial( $previous, $previous, [ sprintf( 'The theme is at version %s already: nothing to do.', $previous ) ], $run, $started );
+		$current = self::against_installed( $target, $previous, false, $run, $started, 'the theme' );
+		if ( null !== $current ) {
+			return $current;
 		}
 
 		if ( function_exists( 'wp_clean_themes_cache' ) ) {
@@ -196,6 +203,10 @@ final class Updates extends Action {
 			// Scanfully queues an update only when one was offered: none now
 			// means it went, or WordPress's update check could not be reached.
 			throw new JobFailed( 'not_available', sprintf( 'WordPress offers no newer version of the theme than %s right now, or its update check could not be reached.', $previous ), self::partial( $previous, $previous, [], $run, $started ) );
+		}
+		$current = self::against_installed( $offered, $previous, true, $run, $started, 'the theme' );
+		if ( null !== $current ) {
+			return $current;
 		}
 
 		$skin   = new UpgraderSkin( $run );
@@ -459,6 +470,43 @@ final class Updates extends Action {
 		$offer = $transient->response[ $key ];
 
 		return is_object( $offer ) ? get_object_vars( $offer ) : ( is_array( $offer ) ? $offer : null );
+	}
+
+	/**
+	 * Compare a version to update to, the one the job asks for or the one
+	 * WordPress offers, with the installed one, as releases: the installed
+	 * release itself changes nothing, and an older one is refused, as
+	 * Scanfully never puts an older, possibly vulnerable, version in place of
+	 * the one on the site.
+	 *
+	 * @param string $version  The version asked for or offered, or ''.
+	 * @param string $previous The installed version.
+	 * @param bool   $offered  Whether WordPress offers it; else the job asks for it.
+	 * @param JobRun $run      The run.
+	 * @param float  $started  When the action started.
+	 * @param string $what     What is updated, for the message.
+	 *
+	 * @return array|null The result of a job with nothing to do, or null when the version is newer.
+	 * @throws JobFailed When the version is older than the installed one.
+	 */
+	private static function against_installed( string $version, string $previous, bool $offered, JobRun $run, float $started, string $what ): ?array {
+		if ( '' === $version ) {
+			return null;
+		}
+		if ( self::same_version( $previous, $version ) ) {
+			return self::partial( $previous, $previous, [ sprintf( '%s is at version %s already: nothing to do.', ucfirst( $what ), $previous ) ], $run, $started );
+		}
+		if ( self::older_version( $version, $previous ) ) {
+			throw new JobFailed(
+				'not_available',
+				$offered
+					? sprintf( 'WordPress offers version %1$s of %2$s, older than the installed %3$s: Scanfully never installs an older version.', $version, $what, $previous )
+					: sprintf( '%1$s is at version %2$s, newer than %3$s: Scanfully never installs an older version.', ucfirst( $what ), $previous, $version ),
+				self::partial( $previous, $previous, [], $run, $started )
+			);
+		}
+
+		return null;
 	}
 
 	/**
