@@ -135,22 +135,27 @@ trait RollbackUpgrade {
 	 * Remove what the run left in wp-content/upgrade: WordPress clears its
 	 * working folder after it put a package in place, but not when it
 	 * refused the package, and that folder holds the older version's files,
-	 * which must not stay where a browser might reach them.
+	 * which must not stay where a browser might reach them. Only what this
+	 * run made goes: the working folders the package check saw, and new
+	 * entries named after this package. Another update running at the same
+	 * time unpacks in the same folder, and its files stay.
 	 *
-	 * @param string[]|null $before The names in wp-content/upgrade before the run, or null when unknown.
+	 * @param string[]|null $before  The names in wp-content/upgrade before the run, or null when unknown.
+	 * @param string        $package The package: a URL, or a local file.
 	 *
 	 * @return void
 	 */
-	private function end_rollback( ?array $before ): void {
+	private function end_rollback( ?array $before, string $package ): void {
 		global $wp_filesystem;
 		if ( ! is_object( $wp_filesystem ) ) {
 			return;
 		}
 		$paths = $this->rollback_working;
-		if ( null !== $before ) {
+		$base  = self::working_name( $package );
+		if ( null !== $before && '' !== $base ) {
 			$folder = trailingslashit( (string) $wp_filesystem->wp_content_dir() ) . 'upgrade/';
 			foreach ( (array) $this->upgrade_entries() as $name ) {
-				if ( ! in_array( $name, $before, true ) ) {
+				if ( ! in_array( $name, $before, true ) && ( $name === $base || 0 === strpos( $name, $base . '-' ) ) ) {
 					$paths[] = $folder . $name;
 				}
 			}
@@ -160,6 +165,26 @@ trait RollbackUpgrade {
 				$wp_filesystem->delete( $path, true );
 			}
 		}
+	}
+
+	/**
+	 * The name WordPress gives a package's working folder in
+	 * wp-content/upgrade, before any suffix: the package file's name without
+	 * .tmp and .zip (WP_Upgrader::unpack_package()). A download is saved
+	 * first under the URL's file name without its extension, followed by a
+	 * dash, random letters and, when that name is taken, a number
+	 * (wp_tempnam()), so its working folder starts with that name and a dash.
+	 *
+	 * @param string $package The package: a URL, or a local file.
+	 *
+	 * @return string
+	 */
+	private static function working_name( string $package ): string {
+		if ( 1 === preg_match( '#^(https?|ftp)://#i', $package ) ) {
+			return (string) preg_replace( '/\.[^.]*$/', '', basename( (string) wp_parse_url( $package, PHP_URL_PATH ) ) );
+		}
+
+		return basename( basename( $package, '.tmp' ), '.zip' );
 	}
 
 	/**

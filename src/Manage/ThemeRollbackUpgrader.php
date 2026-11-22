@@ -90,7 +90,7 @@ final class ThemeRollbackUpgrader extends \Theme_Upgrader {
 		remove_filter( 'upgrader_source_selection', [ $this, 'check_package' ] );
 		remove_filter( 'upgrader_source_selection', [ $this, 'check_rollback_package' ], PHP_INT_MAX );
 		remove_filter( 'upgrader_package_options', [ $this, 'name_rollback_version' ], 100 );
-		$this->end_rollback( $before );
+		$this->end_rollback( $before, (string) $package );
 
 		if ( ! $this->result || is_wp_error( $this->result ) ) {
 			return $this->result;

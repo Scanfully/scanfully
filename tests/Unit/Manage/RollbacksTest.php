@@ -13,6 +13,7 @@ use Brain\Monkey\Functions;
 use Scanfully\Manage\JobFailed;
 use Scanfully\Manage\OwnUpdate;
 use Scanfully\Manage\Package;
+use Scanfully\Manage\RollbackUpgrade;
 use Scanfully\Manage\Rollbacks;
 use Scanfully\Manage\TempBackup;
 
@@ -22,6 +23,7 @@ use Scanfully\Manage\TempBackup;
  * @covers \Scanfully\Manage\WordPressOrg
  * @covers \Scanfully\Manage\OwnUpdate
  * @covers \Scanfully\Manage\Action
+ * @covers \Scanfully\Manage\RollbackUpgrade
  */
 final class RollbacksTest extends SiteTestCase {
 
@@ -748,6 +750,46 @@ final class RollbacksTest extends SiteTestCase {
 		$this->assertNoCopyLeft( 'plugins', 'classic-editor' );
 	}
 
+	public function test_only_what_the_rollback_unpacked_leaves_the_upgrade_folder(): void {
+		Functions\when( 'untrailingslashit' )->alias( static fn( string $path ): string => rtrim( $path, '/\\' ) );
+		$upgrade      = rtrim( (string) WP_CONTENT_DIR, '/\\' ) . '/upgrade';
+		$made_upgrade = ! is_dir( $upgrade );
+		$entries      = [ 'there-before', 'classic-editor.1.6.7-AbC123', 'refused', 'akismet.5.3.1-XyZ987', 'classic-editor.1.6.7.1-QwErTy', 'scanfully-upload-AbCdEf', 'scanfully-upload-ZxCvBn' ];
+		mkdir( $upgrade . '/there-before', 0777, true );
+
+		try {
+			$wordpress_org = new TrackingUpgrader();
+			$before        = $wordpress_org->start( 'classic-editor', '1.6.7' );
+			// The download unpacked under its own name, a folder the package
+			// check saw, and what another update running at the same time
+			// unpacked.
+			foreach ( array_slice( $entries, 1 ) as $entry ) {
+				mkdir( $upgrade . '/' . $entry . '/classic-editor', 0777, true );
+			}
+			$this->assertSame( $upgrade . '/refused/classic-editor/', $wordpress_org->check_rollback_package( $upgrade . '/refused/classic-editor/', $upgrade . '/refused' ) );
+			$wordpress_org->end( $before, 'https://downloads.wordpress.org/plugin/classic-editor.1.6.7.zip' );
+
+			$this->assertDirectoryDoesNotExist( $upgrade . '/classic-editor.1.6.7-AbC123', 'the download this run unpacked' );
+			$this->assertDirectoryDoesNotExist( $upgrade . '/refused', 'the working folder the package check saw' );
+			foreach ( [ 'there-before', 'akismet.5.3.1-XyZ987', 'classic-editor.1.6.7.1-QwErTy', 'scanfully-upload-AbCdEf' ] as $kept ) {
+				$this->assertDirectoryExists( $upgrade . '/' . $kept, $kept . ' is not this run\'s' );
+			}
+
+			$upload = new TrackingUpgrader();
+			$upload->end( $before, $this->tmp . '/scanfully-upload-AbCdEf.tmp' );
+			$this->assertDirectoryDoesNotExist( $upgrade . '/scanfully-upload-AbCdEf', 'the uploaded package this run unpacked' );
+			$this->assertDirectoryExists( $upgrade . '/scanfully-upload-ZxCvBn' );
+			$this->assertDirectoryExists( $upgrade . '/akismet.5.3.1-XyZ987' );
+		} finally {
+			foreach ( $entries as $entry ) {
+				$this->remove( $upgrade . '/' . $entry );
+			}
+			if ( $made_upgrade ) {
+				$this->remove( $upgrade );
+			}
+		}
+	}
+
 	public function test_without_a_filesystem_nothing_changes(): void {
 		$this->filesystem = false;
 
@@ -779,9 +821,84 @@ final class RollbacksTest extends SiteTestCase {
 }
 
 /**
+ * The rollback upgraders' shared part, on its own: what they keep and clean
+ * up around WordPress's run.
+ */
+final class TrackingUpgrader {
+
+	use RollbackUpgrade;
+
+	/**
+	 * The upgrader's messages, by key.
+	 *
+	 * @var array<string, string>
+	 */
+	public $strings = [];
+
+	/**
+	 * Get ready for a rollback.
+	 *
+	 * @param string $folder  The folder the package must unpack to.
+	 * @param string $version The version it must be.
+	 *
+	 * @return string[]|null
+	 */
+	public function start( string $folder, string $version ): ?array {
+		return $this->start_rollback( $folder, $version );
+	}
+
+	/**
+	 * Clean up after a rollback.
+	 *
+	 * @param string[]|null $before  The names in wp-content/upgrade before.
+	 * @param string        $package The package.
+	 */
+	public function end( ?array $before, string $package ): void {
+		$this->end_rollback( $before, $package );
+	}
+
+	/**
+	 * The version of the package.
+	 *
+	 * @return string
+	 */
+	protected function rollback_package_version(): string {
+		return '1.6.7';
+	}
+
+	/**
+	 * What is rolled back.
+	 *
+	 * @return string
+	 */
+	protected function rollback_kind(): string {
+		return 'plugin';
+	}
+}
+
+/**
  * Stands in for WordPress's filesystem, writing directly.
  */
 final class FakeFilesystem {
+
+	/**
+	 * The entries of a folder, by name; false when it is not there.
+	 *
+	 * @param string $path The folder.
+	 *
+	 * @return array<string, array<string, string>>|false
+	 */
+	public function dirlist( string $path ) {
+		if ( ! is_dir( $path ) ) {
+			return false;
+		}
+		$list = [];
+		foreach ( array_diff( (array) scandir( $path ), [ '.', '..' ] ) as $name ) {
+			$list[ (string) $name ] = [ 'name' => (string) $name ];
+		}
+		return $list;
+	}
+
 
 	/**
 	 * The wp-content folder, with a trailing slash.
