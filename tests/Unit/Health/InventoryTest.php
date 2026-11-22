@@ -446,6 +446,53 @@ final class InventoryTest extends TestCase {
 		$this->assertContains( 'theme:parent-theme|1.1||5.9', $seen );
 	}
 
+	public function test_auto_updates_through_the_setting_are_not_forced(): void {
+		$plugins = $this->plugins(
+			[
+				'akismet/akismet.php' => $this->header( 'Akismet', '5.3' ),
+				'premium/premium.php' => $this->header( 'Premium', '2.0' ),
+			]
+		);
+		$themes  = array_column( Inventory::themes(), null, 'stylesheet' );
+
+		$this->assertTrue( $plugins['akismet']['auto_update'] );
+		$this->assertFalse( $plugins['akismet']['auto_update_forced'], 'turning the setting off stops them' );
+		$this->assertFalse( $plugins['premium']['auto_update'] );
+		$this->assertFalse( $plugins['premium']['auto_update_forced'] );
+		$this->assertFalse( $themes['parent-theme']['auto_update_forced'] );
+	}
+
+	public function test_auto_updates_forced_on_by_a_filter(): void {
+		Filters\expectApplied( 'auto_update_plugin' )->andReturn( true );
+		Filters\expectApplied( 'auto_update_theme' )->andReturn( true );
+		$plugins = $this->plugins(
+			[
+				'akismet/akismet.php' => $this->header( 'Akismet', '5.3' ),
+				'premium/premium.php' => $this->header( 'Premium', '2.0' ),
+			]
+		);
+		$themes  = array_column( Inventory::themes(), null, 'stylesheet' );
+
+		$this->assertTrue( $plugins['premium']['auto_update_forced'], 'on without being in the setting' );
+		$this->assertTrue( $plugins['akismet']['auto_update_forced'], 'in the setting, and still on without it' );
+		$this->assertTrue( $themes['parent-theme']['auto_update'] );
+		$this->assertTrue( $themes['parent-theme']['auto_update_forced'] );
+	}
+
+	public function test_auto_updates_forced_on_by_the_update_offer(): void {
+		$this->transients['update_plugins']->response['premium/premium.php']['autoupdate'] = true;
+		$this->transients['update_plugins']->response['akismet/akismet.php']->autoupdate   = true;
+		$plugins = $this->plugins(
+			[
+				'akismet/akismet.php' => $this->header( 'Akismet', '5.3' ),
+				'premium/premium.php' => $this->header( 'Premium', '2.0' ),
+			]
+		);
+
+		$this->assertTrue( $plugins['premium']['auto_update_forced'] );
+		$this->assertTrue( $plugins['akismet']['auto_update_forced'], 'the offer updates it whatever the setting says' );
+	}
+
 	public function test_the_plugins_report_their_file_checks(): void {
 		$this->options['scanfully_plugin_checksums'] = [
 			'akismet/akismet.php' => [
