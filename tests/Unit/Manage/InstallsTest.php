@@ -314,6 +314,34 @@ final class InstallsTest extends SiteTestCase {
 		$this->assertSame( [], $this->installs );
 	}
 
+	public function test_a_wordpress_org_package_over_plain_http_is_never_installed(): void {
+		$this->wporg = static fn( string $kind, array $args ) => (object) [
+			'version'       => '5.3.1',
+			'download_link' => "http://downloads.wordpress.org/$kind/{$args['slug']}.5.3.1.zip",
+			'versions'      => [
+				'5.2.0' => "HTTP://downloads.wordpress.org/$kind/{$args['slug']}.5.2.0.zip",
+			],
+		];
+
+		$plugin = $this->failure( fn() => Installs::plugin( [ 'slug' => 'akismet' ], static function (): void {}, $this->run ) );
+		$theme  = $this->failure(
+			fn() => Installs::theme(
+				[
+					'slug'    => 'blocksy',
+					'version' => '5.2.0',
+				],
+				static function (): void {},
+				$this->run
+			)
+		);
+
+		foreach ( [ $plugin, $theme ] as $e ) {
+			$this->assertSame( 'package', $e->error_class() );
+			$this->assertStringContainsString( 'over plain HTTP instead of HTTPS', $e->getMessage() );
+		}
+		$this->assertSame( [], $this->installs );
+	}
+
 	public function test_no_file_changes_allowed_installs_nothing(): void {
 		$this->file_mods = false;
 

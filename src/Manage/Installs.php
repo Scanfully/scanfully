@@ -17,8 +17,9 @@ namespace Scanfully\Manage;
  *
  * An install from wordpress.org asks WordPress's plugins_api() or
  * themes_api() for the package of the slug and the version, never a URL
- * from the job. An upload is downloaded from the single-use link the pull
- * gave, and installed only when its SHA-256 is the one Scanfully checked
+ * from the job, and downloads it only from wordpress.org over HTTPS. An
+ * upload is downloaded from the single-use link the pull gave, and
+ * installed only when its SHA-256 is the one Scanfully checked
  * (Package). The result names the host the package came from (source),
  * never a URL. A child theme whose parent is not installed brings its
  * parent along from wordpress.org, as WordPress's own theme installer does
@@ -259,6 +260,12 @@ final class Installs extends Action {
 		$host = self::host( $package );
 		if ( 'wordpress.org' !== $host && ! self::ends_with( $host, '.wordpress.org' ) ) {
 			throw new JobFailed( 'package', sprintf( 'WordPress named a download of the %s "%s" on %s instead of wordpress.org, so Scanfully did not install it (a plugin on the site may change where installs come from).', $kind, $slug, '' === $host ? 'an unknown host' : $host ) );
+		}
+		// WordPress asks wordpress.org over plain HTTP when HTTPS fails, and
+		// its download signature check lets an unsigned package through: only
+		// a download over HTTPS proves the package is wordpress.org's.
+		if ( 1 !== preg_match( '#^https://#i', $package ) ) {
+			throw new JobFailed( 'package', sprintf( 'WordPress named a download of the %s "%s" over plain HTTP instead of HTTPS, so Scanfully did not install it (the site may not reach wordpress.org over HTTPS).', $kind, $slug ) );
 		}
 
 		return [
