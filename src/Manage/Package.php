@@ -53,6 +53,20 @@ final class Package {
 	private const TIMEOUT = 300;
 
 	/**
+	 * Seconds to wait before the second try of a download Scanfully answered
+	 * with a server error.
+	 */
+	private const RETRY_PAUSE = 2;
+
+	/**
+	 * For tests: waits a number of seconds before a download is tried again.
+	 * PHP's sleep() when null.
+	 *
+	 * @var callable|null
+	 */
+	public static $pause = null;
+
+	/**
 	 * Download the job's upload to a temporary file and check its SHA-256.
 	 *
 	 * @param JobRun $run    The run, which gave the download and removes the file on the way out.
@@ -126,6 +140,12 @@ final class Package {
 	 * the size the pull named (when it named one) and 50 MB, plus one byte
 	 * to tell a larger file.
 	 *
+	 * A server error (5xx) is tried once more after a short pause: Scanfully
+	 * gives a download back when it could not read the file, or had no room
+	 * to serve it, so the second try can work. Never a 4xx: the download was
+	 * used, or its lease ended, and a second try cannot change that. Either
+	 * way the file is checked against its SHA-256 afterwards.
+	 *
 	 * @param string   $url  The URL.
 	 * @param string   $file The file.
 	 * @param JobRun   $run  The run.
@@ -136,19 +156,25 @@ final class Package {
 	 */
 	private static function download( string $url, string $file, JobRun $run, ?int $size ): void {
 		$limit = ( null === $size ? self::MAX_BYTES : min( self::MAX_BYTES, $size ) ) + 1;
+		$args  = [
+			'timeout'             => self::TIMEOUT,
+			'stream'              => true,
+			'filename'            => $file,
+			'limit_response_size' => $limit,
+			'redirection'         => 0,
+			'headers'             => [ 'Accept' => 'application/zip, application/octet-stream' ],
+		];
 		$run->beat( true );
-		$response = wp_remote_get(
-			$url,
-			[
-				'timeout'             => self::TIMEOUT,
-				'stream'              => true,
-				'filename'            => $file,
-				'limit_response_size' => $limit,
-				'redirection'         => 0,
-				'headers'             => [ 'Accept' => 'application/zip, application/octet-stream' ],
-			]
-		);
+		$response = wp_remote_get( $url, $args );
 		$run->beat( true );
+		$status  = is_wp_error( $response ) ? 0 : (int) wp_remote_retrieve_response_code( $response );
+		$retried = $status >= 500 && $status < 600;
+		if ( $retried ) {
+			$run->log( sprintf( 'The download of the upload answered HTTP %d: Scanfully tried it once more.', $status ) );
+			call_user_func( self::$pause ?? 'sleep', self::RETRY_PAUSE );
+			$response = wp_remote_get( $url, $args );
+			$run->beat( true );
+		}
 		if ( is_wp_error( $response ) ) {
 			$message = $response->get_error_message();
 			throw new JobFailed(
@@ -158,7 +184,7 @@ final class Package {
 		}
 		$status = (int) wp_remote_retrieve_response_code( $response );
 		if ( 200 !== $status ) {
-			throw new JobFailed( 'package', sprintf( 'The upload could not be downloaded: the download answered HTTP %d. Its link is single use and valid until the job\'s lease ends.', $status ) );
+			throw new JobFailed( 'package', sprintf( 'The upload could not be downloaded: the download answered HTTP %d%s. Its link is single use and valid until the job\'s lease ends.', $status, $retried ? ' on its second try' : '' ) );
 		}
 		clearstatcache( true, $file );
 		$got = is_file( $file ) ? (int) filesize( $file ) : 0;
