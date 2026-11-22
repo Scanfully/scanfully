@@ -13,7 +13,8 @@ namespace Scanfully\Tests\Unit\Manage;
  * deletes. prepare() hands the statement and its values through as they are.
  * Also the counters' atomic increment (INSERT ... ON DUPLICATE KEY UPDATE),
  * and deletes by prefix of the rows whose value is below a number or whose
- * name is not one of a few.
+ * name is not one of a few. A read can answer an older value once, as a
+ * read of another process before a write.
  */
 final class FakeWpdb {
 
@@ -30,6 +31,14 @@ final class FakeWpdb {
 	 * @var array<string, string>
 	 */
 	public array $rows = [];
+
+	/**
+	 * Values the next read of a name answers instead of its row, once: what
+	 * another process read before a write of this one.
+	 *
+	 * @var array<string, string>
+	 */
+	public array $reads_once = [];
 
 	/**
 	 * The option ids, by option name, as the table hands them out.
@@ -164,7 +173,13 @@ final class FakeWpdb {
 	 * @return string|null
 	 */
 	public function get_var( array $prepared ): ?string {
-		return $this->rows[ $prepared[1][0] ] ?? null;
+		$name = $prepared[1][0];
+		if ( isset( $this->reads_once[ $name ] ) ) {
+			$value = $this->reads_once[ $name ];
+			unset( $this->reads_once[ $name ] );
+			return $value;
+		}
+		return $this->rows[ $name ] ?? null;
 	}
 
 	/**

@@ -594,8 +594,8 @@ class Controller {
 					return;
 				}
 				if ( JobToken::INVALID !== $check && ! RunLock::take( $id, self::lock_until( $job, $now ), $now ) ) {
-					// Another job runs on the site: this one waits for the
-					// next pull.
+					// Another job runs on the site, or this one in another
+					// process: this one waits for the next pull.
 					return;
 				}
 				$running = [
@@ -606,6 +606,8 @@ class Controller {
 					'action'     => isset( $job['action'] ) && is_string( $job['action'] ) ? $job['action'] : '',
 				];
 				if ( ! Ledger::move( $id, $row, $running ) ) {
+					// Another process started the job meanwhile: release the
+					// lock only when this process took it, never that run's.
 					RunLock::release( $id );
 					return;
 				}
@@ -625,7 +627,9 @@ class Controller {
 				$started = (int) ( $row['started_at'] ?? $row['at'] );
 				$result  = Runner::failed( $started, $now, 'fatal', 'The job started on the site but never ended, for example because PHP stopped. What it changed is unknown.' );
 				self::finish( $id, $started, $result );
-				RunLock::release( $id );
+				// The run's process is gone or quiet: its lock goes once its
+				// own time has passed, as every heartbeat extends it.
+				RunLock::release_expired( $id, $now );
 				break;
 			case Ledger::DONE:
 				self::report( $id );
