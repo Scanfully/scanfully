@@ -45,10 +45,11 @@ final class CapabilitiesTest extends TestCase {
 		if ( ! defined( 'WP_CONTENT_DIR' ) ) {
 			define( 'WP_CONTENT_DIR', sys_get_temp_dir() . '/scanfully-capabilities-content' );
 		}
+		$GLOBALS['wp_version'] = '7.1.3';
 	}
 
 	protected function tear_down(): void {
-		unset( $GLOBALS['scanfully_test_action_scheduler'] );
+		unset( $GLOBALS['scanfully_test_action_scheduler'], $GLOBALS['wp_version'] );
 		$this->remove( $this->dir );
 		parent::tear_down();
 	}
@@ -78,7 +79,7 @@ final class CapabilitiesTest extends TestCase {
 		$this->assertSame(
 			[
 				'plugin_version' => SCANFULLY_VERSION,
-				'actions' => [ 'ping', 'update_plugin', 'update_theme', 'update_core', 'update_translations', 'install_plugin', 'install_theme', 'install_plugin_upload', 'install_theme_upload', 'activate_plugin', 'deactivate_plugin', 'switch_theme', 'delete_plugin', 'delete_theme' ],
+				'actions' => [ 'ping', 'update_plugin', 'update_theme', 'update_core', 'update_translations', 'install_plugin', 'install_theme', 'install_plugin_upload', 'install_theme_upload', 'activate_plugin', 'deactivate_plugin', 'switch_theme', 'delete_plugin', 'delete_theme', 'rollback_plugin', 'rollback_theme' ],
 				'file_mods_allowed' => true,
 				'auto_updater_enabled' => true,
 				'fs_method' => 'direct',
@@ -97,6 +98,16 @@ final class CapabilitiesTest extends TestCase {
 			array_diff_key( Capabilities::get(), [ 'mu_plugin_writable' => true ] )
 		);
 		$this->assertIsBool( Capabilities::get()['mu_plugin_writable'] );
+	}
+
+	public function test_rollbacks_are_left_out_before_wordpress_6_3(): void {
+		$GLOBALS['wp_version'] = '6.2.2';
+
+		$actions = Capabilities::get()['actions'];
+
+		$this->assertNotContains( 'rollback_plugin', $actions );
+		$this->assertNotContains( 'rollback_theme', $actions );
+		$this->assertContains( 'update_plugin', $actions );
 	}
 
 	public function test_the_actions_key_is_a_list_even_when_empty(): void {
@@ -295,7 +306,7 @@ final class CapabilitiesTest extends TestCase {
 		$capabilities = OptionsController::with_scope( true, [ Capabilities::class, 'get' ] );
 		$this->assertSame( 'network', $capabilities['connection_kind'] );
 		$this->assertSame(
-			[ 'ping', 'update_plugin', 'update_theme', 'update_core', 'update_translations', 'install_plugin', 'install_theme', 'install_plugin_upload', 'install_theme_upload', 'delete_plugin', 'delete_theme', 'login' ],
+			[ 'ping', 'update_plugin', 'update_theme', 'update_core', 'update_translations', 'install_plugin', 'install_theme', 'install_plugin_upload', 'install_theme_upload', 'delete_plugin', 'delete_theme', 'rollback_plugin', 'rollback_theme', 'login' ],
 			$capabilities['actions'],
 			'activating, deactivating and switching themes act per site: not on a network'
 		);

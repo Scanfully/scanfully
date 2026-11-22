@@ -363,6 +363,7 @@ final class UninstallTest extends TestCase {
 			'scanfully_connect_access_token'  => 'sfy_sat_net',
 			'scanfully_connect_refresh_token' => 'sfy_srt_net',
 			'scanfully_connect_address'       => hash( 'sha256', 'network.test' ),
+			'scanfully_manage_rollback_backups' => [ 'plugins/classic-editor' ],
 		];
 		$this->answers      = [ '/sites/net-site/connect/revoke' => 401 ];
 
@@ -379,7 +380,7 @@ final class UninstallTest extends TestCase {
 		$this->assertSame( 'Bearer sfy_sat_net', $this->posts[0][1]['headers']['Authorization'] );
 		$this->assertSame( 'sfy_srt_net', $this->posts[1][1]['body']['token'], 'the network\'s expired access token falls back to its refresh token' );
 		$this->assertSame( 'Bearer sfy_sat_2', $this->posts[2][1]['headers']['Authorization'] );
-		$this->assertSame( [], $this->site_options );
+		$this->assertSame( [], $this->site_options, 'the connection and the copies a rollback noted' );
 		$this->assertSame( [], $this->left( 2 ) );
 	}
 }

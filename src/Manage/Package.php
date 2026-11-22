@@ -72,7 +72,7 @@ final class Package {
 	 * @param JobRun $run    The run, which gave the download and removes the file on the way out.
 	 * @param string $sha256 The SHA-256 the job's signed parameters hold.
 	 *
-	 * @return array{file: string, source: string} The temporary file, and the host it came from.
+	 * @return array{file: string, source: string, folder: string} The temporary file, the host it came from, and the one top-level folder it unpacks to.
 	 * @throws JobFailed When the job has no download, it failed, or the file is not the one Scanfully checked.
 	 */
 	public static function fetch( JobRun $run, string $sha256 ): array {
@@ -100,10 +100,11 @@ final class Package {
 			}
 		);
 
+		$folder = '';
 		try {
 			self::download( $package['url'], $file, $run, $package['size'] ?? null );
 			self::verify( $file, $sha256 );
-			self::inspect( $file, $run );
+			$folder = self::inspect( $file, $run );
 		} catch ( JobFailed $e ) {
 			self::remove( $file );
 			throw $e;
@@ -113,6 +114,7 @@ final class Package {
 		return [
 			'file'   => $file,
 			'source' => $source,
+			'folder' => $folder,
 		];
 	}
 
@@ -226,10 +228,10 @@ final class Package {
 	 * @param int    $max_bytes   The most bytes it may unpack to.
 	 * @param int    $max_entries The most entries it may hold.
 	 *
-	 * @return void
+	 * @return string The one top-level folder.
 	 * @throws JobFailed When it is not a ZIP Scanfully installs.
 	 */
-	public static function inspect( string $file, JobRun $run, int $max_bytes = self::MAX_UNPACKED, int $max_entries = self::MAX_ENTRIES ): void {
+	public static function inspect( string $file, JobRun $run, int $max_bytes = self::MAX_UNPACKED, int $max_entries = self::MAX_ENTRIES ): string {
 		if ( ! class_exists( 'ZipArchive' ) ) {
 			throw new JobFailed( 'package', 'The site\'s PHP has no ZipArchive, so Scanfully cannot check the upload before it is unpacked, and did not install it.' );
 		}
@@ -237,6 +239,7 @@ final class Package {
 		if ( true !== $zip->open( $file, self::open_flags( defined( 'ZipArchive::RDONLY' ) ) ) ) {
 			throw new JobFailed( 'package', 'The upload is not a ZIP file the site can read, so nothing was unpacked or installed.' );
 		}
+		$top = '';
 		try {
 			$count = (int) $zip->count();
 			if ( 0 === $count || $count > $max_entries ) {
@@ -260,7 +263,7 @@ final class Package {
 				}
 				$seen[ $names[ $i ] ] = true;
 			}
-			self::check_names( $names );
+			$top = self::check_names( $names );
 			if ( $declared > $max_bytes ) {
 				throw new JobFailed( 'package', self::too_large( $max_bytes ) );
 			}
@@ -297,6 +300,8 @@ final class Package {
 		} finally {
 			$zip->close();
 		}
+
+		return $top;
 	}
 
 	/**
@@ -305,10 +310,10 @@ final class Package {
 	 *
 	 * @param string[] $names The entry names.
 	 *
-	 * @return void
+	 * @return string The top-level folder.
 	 * @throws JobFailed When they are not.
 	 */
-	private static function check_names( array $names ): void {
+	private static function check_names( array $names ): string {
 		$top = null;
 		foreach ( $names as $name ) {
 			$path = str_replace( '\\', '/', $name );
@@ -325,6 +330,8 @@ final class Package {
 			}
 			$top = $folder;
 		}
+
+		return (string) $top;
 	}
 
 	/**

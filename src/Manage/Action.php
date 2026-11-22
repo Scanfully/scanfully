@@ -113,7 +113,7 @@ abstract class Action {
 	/**
 	 * The upgrader of a kind, with the skin.
 	 *
-	 * @param string       $kind plugin, theme, core or translations.
+	 * @param string       $kind plugin, theme, core, translations, or plugin_rollback and theme_rollback (the upgraders that put an older version in place).
 	 * @param UpgraderSkin $skin The skin.
 	 *
 	 * @return object
@@ -127,6 +127,10 @@ abstract class Action {
 				return new \Plugin_Upgrader( $skin );
 			case 'theme':
 				return new \Theme_Upgrader( $skin );
+			case 'plugin_rollback':
+				return new PluginRollbackUpgrader( $skin );
+			case 'theme_rollback':
+				return new ThemeRollbackUpgrader( $skin );
 			case 'core':
 				return new \Core_Upgrader( $skin );
 			default:
@@ -215,7 +219,7 @@ abstract class Action {
 	 *
 	 * @return bool
 	 */
-	protected static function same_version( string $a, string $b ): bool {
+	public static function same_version( string $a, string $b ): bool {
 		return '' !== $a && ( $a === $b || version_compare( self::release( $a ), self::release( $b ), '==' ) );
 	}
 
@@ -319,6 +323,73 @@ abstract class Action {
 		}
 		$problem = self::filesystem_problem( $what );
 		throw new JobFailed( 'filesystem', null !== $problem ? $problem['message'] : sprintf( 'WordPress could not connect to the site\'s files, so the %s could not run.', $what ) );
+	}
+
+	/**
+	 * Switch a plugin on again when the upgrader switched it off: only when
+	 * it was active before, is inactive now, and its files are known to be
+	 * complete: the change succeeded and they are the version it put in
+	 * place, or they are the previous version (WordPress put the old files
+	 * back). Returns a problem when the plugin stays off.
+	 *
+	 * @param string $file     The plugin file.
+	 * @param bool   $active   Whether it was active before.
+	 * @param bool   $network  Whether it was active network-wide.
+	 * @param bool   $changed  Whether the upgrader answered success.
+	 * @param string $wanted   The version the change puts in place.
+	 * @param string $previous The version before.
+	 * @param JobRun $run      The run.
+	 * @param string $change   What ran, for the messages: update, rollback.
+	 *
+	 * @return array{class: string, message: string}|null
+	 */
+	protected static function restore_plugin( string $file, bool $active, bool $network, bool $changed, string $wanted, string $previous, JobRun $run, string $change = 'update' ): ?array {
+		if ( ! $active || ( $network ? is_plugin_active_for_network( $file ) : is_plugin_active( $file ) ) ) {
+			return null;
+		}
+		$version = self::plugin_version( $file );
+		if ( '' === $version ) {
+			return [
+				'class'   => 'filesystem',
+				'message' => sprintf( 'The plugin\'s files are missing after the %s, so it is no longer active.', $change ),
+			];
+		}
+		// As releases: an update server may write 5.2 where the files say 5.2.0.
+		if ( ! ( ( $changed && self::same_version( $version, $wanted ) ) || self::same_version( $version, $previous ) ) ) {
+			return [
+				'class'   => 'package',
+				'message' => $changed
+					? sprintf( 'The plugin was switched off for the %1$s, and its files now say version %2$s instead of %3$s, so Scanfully left it switched off.', $change, $version, $wanted )
+					: sprintf( 'The plugin was switched off for the %1$s and its files say version %2$s after the failed %1$s, so Scanfully left it switched off.', $change, $version ),
+			];
+		}
+		$result = activate_plugin( $file, '', $network, true );
+		if ( is_wp_error( $result ) ) {
+			return [
+				'class'   => 'other',
+				'message' => sprintf( 'The plugin was switched off for the %s and could not be switched on again: ', $change ) . $result->get_error_message(),
+			];
+		}
+		$run->log( sprintf( 'Scanfully switched the plugin on again after the %s, as it was active before.', $change ) );
+
+		return null;
+	}
+
+	/**
+	 * The problem of a change WordPress reported done whose files say
+	 * another version.
+	 *
+	 * @param string $wanted The version asked for.
+	 * @param string $after  The version now.
+	 * @param string $change What ran, for the message: update, rollback.
+	 *
+	 * @return array{class: string, message: string}
+	 */
+	protected static function wrong_version( string $wanted, string $after, string $change = 'update' ): array {
+		return [
+			'class'   => 'package',
+			'message' => sprintf( 'WordPress reported the %s done, but the files say version %s instead of %s.', $change, '' === $after ? '(none)' : $after, $wanted ),
+		];
 	}
 
 	/**

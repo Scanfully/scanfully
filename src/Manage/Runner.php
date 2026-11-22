@@ -46,6 +46,8 @@ class Runner {
 	public const ACTION_SWITCH_THEME          = 'switch_theme';
 	public const ACTION_DELETE_PLUGIN         = 'delete_plugin';
 	public const ACTION_DELETE_THEME          = 'delete_theme';
+	public const ACTION_ROLLBACK_PLUGIN       = 'rollback_plugin';
+	public const ACTION_ROLLBACK_THEME        = 'rollback_theme';
 
 	/**
 	 * Seconds between two heartbeats of a long action.
@@ -71,14 +73,15 @@ class Runner {
 	/**
 	 * Result fields never dropped to fit the size.
 	 */
-	private const KEPT_FIELDS = [ 'previous_version', 'new_version', 'activity_event_ids', 'duration_ms', 'slug', 'stylesheet', 'source', 'active', 'previous_theme' ];
+	private const KEPT_FIELDS = [ 'previous_version', 'new_version', 'activity_event_ids', 'duration_ms', 'slug', 'stylesheet', 'source', 'active', 'previous_theme', 'auto_update_turned_off' ];
 
 	/**
 	 * The actions this plugin version runs, by name: the callable takes the
 	 * job's parameters, a heartbeat callable and the JobRun, and returns the
-	 * result or throws JobFailed.
+	 * result or throws JobFailed. An entry with min_wp is offered and run
+	 * only on that WordPress version or later.
 	 *
-	 * @return array<string, array{run: callable, long: bool, files?: bool, network?: bool}>
+	 * @return array<string, array{run: callable, long: bool, files?: bool, network?: bool, min_wp?: string}>
 	 */
 	private static function registry(): array {
 		$update = static function ( callable $run ): array {
@@ -125,6 +128,10 @@ class Runner {
 			self::ACTION_SWITCH_THEME          => $change( [ Toggles::class, 'switch_theme' ], false, false ),
 			self::ACTION_DELETE_PLUGIN         => $change( [ Deletes::class, 'plugin' ], true, true ),
 			self::ACTION_DELETE_THEME          => $change( [ Deletes::class, 'theme' ], true, true ),
+			// A rollback replaces the files as an update does, with
+			// WordPress's temporary backup, which WordPress 6.3 added.
+			self::ACTION_ROLLBACK_PLUGIN       => $update( [ Rollbacks::class, 'plugin' ] ) + [ 'min_wp' => '6.3' ],
+			self::ACTION_ROLLBACK_THEME        => $update( [ Rollbacks::class, 'theme' ] ) + [ 'min_wp' => '6.3' ],
 		];
 	}
 
@@ -133,7 +140,8 @@ class Runner {
 	 * the capabilities report: the ones that change files only when
 	 * WordPress may write them without asking for credentials. On a multisite
 	 * network none for a monitoring-only connection (Connect\Multisite), and
-	 * the entries marked network for the network connection.
+	 * the entries marked network for the network connection. An entry that
+	 * needs a newer WordPress than the site runs is left out.
 	 *
 	 * @param bool $can_change_files Whether WordPress may change files and has a usable way to write them.
 	 *
@@ -149,12 +157,39 @@ class Runner {
 			if ( $network && empty( $entry['network'] ) ) {
 				continue;
 			}
+			if ( isset( $entry['min_wp'] ) && ! self::wordpress_at_least( $entry['min_wp'] ) ) {
+				continue;
+			}
 			if ( $can_change_files || empty( $entry['files'] ) ) {
 				$names[] = $name;
 			}
 		}
 
 		return $names;
+	}
+
+	/**
+	 * Whether the site runs a WordPress version, or a later one. An unknown
+	 * version is not.
+	 *
+	 * @param string $minimum The version.
+	 *
+	 * @return bool
+	 */
+	private static function wordpress_at_least( string $minimum ): bool {
+		$version = self::wordpress_version();
+
+		return '' !== $version && version_compare( $version, $minimum, '>=' );
+	}
+
+	/**
+	 * The WordPress version the site runs, as WordPress keeps it while it
+	 * runs; '' when unknown.
+	 *
+	 * @return string
+	 */
+	private static function wordpress_version(): string {
+		return (string) ( $GLOBALS['wp_version'] ?? '' );
 	}
 
 	/**
@@ -207,6 +242,10 @@ class Runner {
 		}
 		if ( \Scanfully\Connect\Network::multisite() && empty( $entry['network'] ) ) {
 			return self::failed( $started, (int) $now(), 'multisite_refused', sprintf( 'On a multisite network, Scanfully does not run the action "%s" yet: it acts per site of the network.', $action ) );
+		}
+		if ( isset( $entry['min_wp'] ) && ! self::wordpress_at_least( $entry['min_wp'] ) ) {
+			$version = self::wordpress_version();
+			return self::failed( $started, (int) $now(), 'not_supported', sprintf( 'The action "%1$s" needs WordPress %2$s or later; the site runs %3$s.', $action, $entry['min_wp'], '' === $version ? 'a WordPress version Scanfully could not read' : 'WordPress ' . $version ) );
 		}
 
 		$failure = null;

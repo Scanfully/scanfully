@@ -83,6 +83,24 @@ abstract class SiteTestCase extends TestCase {
 	public array $installs = [];
 
 	/**
+	 * What the fake upgrader's rollback() does: takes the kind
+	 * (plugin_rollback or theme_rollback), the plugin file or stylesheet,
+	 * the package, the fake upgrader and the args, and returns the
+	 * upgrader's answer.
+	 *
+	 * @var callable
+	 */
+	public $rollback;
+
+	/**
+	 * The calls of rollback(): kind, plugin file or stylesheet, package and
+	 * args.
+	 *
+	 * @var array<int, array{0: string, 1: string, 2: string, 3: array}>
+	 */
+	public array $rollbacks = [];
+
+	/**
 	 * What plugins_api() and themes_api() answer: takes the kind and the args.
 	 *
 	 * @var callable
@@ -152,6 +170,7 @@ abstract class SiteTestCase extends TestCase {
 			'translations' => [],
 		];
 		$this->install    = static fn() => true;
+		$this->rollback   = static fn() => true;
 		$this->wporg      = static fn() => new \WP_Error( 'plugins_api_failed', 'Plugin not found.' );
 		$this->activate   = function ( string $file ) {
 			$this->active[ $file ] = true;
@@ -335,7 +354,8 @@ abstract class SiteTestCase extends TestCase {
 }
 
 /**
- * Stands in for Plugin_Upgrader and Theme_Upgrader's install().
+ * Stands in for Plugin_Upgrader and Theme_Upgrader's install(), and the
+ * rollback upgraders' rollback().
  */
 final class FakeInstaller {
 
@@ -390,6 +410,20 @@ final class FakeInstaller {
 	public function install( string $package ) {
 		$this->site->installs[] = [ $this->kind, $package ];
 		return ( $this->site->install )( $this->kind, $package, $this );
+	}
+
+	/**
+	 * Put a package of an installed plugin or theme in place of it.
+	 *
+	 * @param string $item    The plugin file or stylesheet.
+	 * @param string $package The package.
+	 * @param array  $args    The args: version.
+	 *
+	 * @return mixed
+	 */
+	public function rollback( string $item, string $package, array $args = [] ) {
+		$this->site->rollbacks[] = [ $this->kind, $item, $package, $args ];
+		return ( $this->site->rollback )( $this->kind, $item, $package, $this, $args );
 	}
 
 	/**
