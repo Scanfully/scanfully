@@ -21,8 +21,11 @@ use Scanfully\Main;
  * runs (Scanfully checked it when the job was queued, and the site may have
  * changed since): a plugin that is switched on is refused as plugin_active,
  * a theme the site uses, or the parent of the theme it uses, as
- * theme_in_use. The Scanfully plugin itself is never deleted by a job.
- * Software that is not on the site fails as not_installed.
+ * theme_in_use. delete_plugins() removes a plugin's whole folder, so every
+ * plugin in that folder counts: one that is switched on, on this site, for
+ * the network or on any site of the network, refuses the delete. The
+ * Scanfully plugin itself is never deleted by a job, nor a folder that holds
+ * it. Software that is not on the site fails as not_installed.
  */
 final class Deletes extends Action {
 
@@ -46,16 +49,32 @@ final class Deletes extends Action {
 		if ( null === $file ) {
 			throw new JobFailed( 'not_installed', sprintf( 'The plugin "%s" is not installed on the site: Scanfully deleted nothing.', $slug ), self::partial( '', '', [], $run, $started, $extra ) );
 		}
-		if ( Main::is_own_plugin( $file ) ) {
-			throw new JobFailed( 'not_supported', 'Scanfully never deletes its own plugin through a job: that would end Scanfully Manage on the site. Delete it in WordPress.' );
+		$removed = self::removed_with( $file );
+		foreach ( $removed as $one ) {
+			if ( Main::is_own_plugin( $one ) ) {
+				throw new JobFailed( 'not_supported', 'Scanfully never deletes its own plugin through a job: that would end Scanfully Manage on the site. Delete it in WordPress.' );
+			}
 		}
 		$version = self::plugin_version( $file );
+		$twin    = self::same_slug_elsewhere( $slug, $file );
+		if ( null !== $twin ) {
+			throw new JobFailed( 'not_supported', sprintf( 'Two plugins on the site have the slug "%1$s" (%2$s and %3$s), so Scanfully cannot tell which one to delete and deleted neither. Delete it in WordPress.', $slug, $file, $twin ), self::partial( $version, $version, [], $run, $started, $extra ) );
+		}
 		if ( is_plugin_active( $file ) || ( is_multisite() && is_plugin_active_for_network( $file ) ) ) {
 			throw new JobFailed( 'plugin_active', 'The plugin is switched on, so Scanfully did not delete it. Switch it off first.', self::partial( $version, $version, [], $run, $started, $extra ) );
 		}
+		$neighbour = self::active_neighbour( $file, $removed );
+		if ( null !== $neighbour ) {
+			throw new JobFailed( 'plugin_active', sprintf( 'The plugin\'s folder also holds %s, which is switched on, and deleting the plugin removes the whole folder, so Scanfully did not delete it. Switch that plugin off first.', $neighbour ), self::partial( $version, $version, [], $run, $started, $extra ) );
+		}
 		$elsewhere = self::network_site_using(
 			static function ( array $site ) use ( $file ): bool {
-				return in_array( $file, $site['active_plugins'], true );
+				foreach ( $site['active_plugins'] as $active ) {
+					if ( self::removes( $file, $active ) ) {
+						return true;
+					}
+				}
+				return false;
 			},
 			$beat
 		);
@@ -79,6 +98,89 @@ final class Deletes extends Action {
 		$folder = '.' === dirname( $file ) ? WP_PLUGIN_DIR . '/' . $file : WP_PLUGIN_DIR . '/' . dirname( $file );
 
 		return self::deleted( $result, $folder, $version, 'plugin', $run, $started, $extra );
+	}
+
+	/**
+	 * Whether a delete of a plugin file removes another plugin file (or the
+	 * file itself): delete_plugins() removes the whole folder of a plugin in
+	 * a folder, and only the file of a single-file plugin.
+	 *
+	 * @param string $file  The plugin file the delete is for, relative to the plugins folder.
+	 * @param string $other Another plugin file, relative to the plugins folder.
+	 *
+	 * @return bool
+	 */
+	private static function removes( string $file, string $other ): bool {
+		$folder = dirname( $file );
+		$other  = str_replace( '\\', '/', $other );
+
+		return '.' === $folder ? $other === $file : 0 === strpos( $other, $folder . '/' );
+	}
+
+	/**
+	 * The plugin files WordPress lists that a delete of a plugin file
+	 * removes, the file itself first.
+	 *
+	 * @param string $file The plugin file, relative to the plugins folder.
+	 *
+	 * @return string[]
+	 */
+	private static function removed_with( string $file ): array {
+		$removed = [ $file ];
+		foreach ( array_keys( get_plugins() ) as $other ) {
+			$other = (string) $other;
+			if ( $other !== $file && self::removes( $file, $other ) ) {
+				$removed[] = $other;
+			}
+		}
+
+		return $removed;
+	}
+
+	/**
+	 * Another plugin file WordPress lists with the same slug that the delete
+	 * would not remove (a single-file plugin and a folder of one name), or
+	 * null: then the slug does not say which plugin the job is for.
+	 *
+	 * @param string $slug The slug.
+	 * @param string $file The plugin file the slug found.
+	 *
+	 * @return string|null
+	 */
+	private static function same_slug_elsewhere( string $slug, string $file ): ?string {
+		foreach ( array_keys( get_plugins() ) as $other ) {
+			$other = (string) $other;
+			if ( self::plugin_slug( $other ) === $slug && ! self::removes( $file, $other ) ) {
+				return $other;
+			}
+		}
+
+		return null;
+	}
+
+	/**
+	 * Another plugin file the delete removes that is switched on, on this
+	 * site or for the network, or null. The site's own list of active
+	 * plugins is read too, for an active file WordPress does not list.
+	 *
+	 * @param string   $file    The plugin file the delete is for.
+	 * @param string[] $removed The plugin files the delete removes.
+	 *
+	 * @return string|null
+	 */
+	private static function active_neighbour( string $file, array $removed ): ?string {
+		foreach ( $removed as $other ) {
+			if ( $other !== $file && ( is_plugin_active( $other ) || ( is_multisite() && is_plugin_active_for_network( $other ) ) ) ) {
+				return $other;
+			}
+		}
+		foreach ( (array) get_option( 'active_plugins', [] ) as $active ) {
+			if ( is_string( $active ) && $active !== $file && self::removes( $file, $active ) ) {
+				return $active;
+			}
+		}
+
+		return null;
 	}
 
 	/**
