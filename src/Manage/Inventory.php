@@ -19,16 +19,18 @@ use Scanfully\Health;
  * Health\Inventory, read without the capabilities check (the API keeps the
  * stored row, and the check writes a test file in wp-content) and without
  * the plugins' and themes' descriptions (long text a comparison does not
- * need, which would push a large site's result past the size the API takes).
+ * need, which would push a large site's result past the size the API takes)
+ * and the plugins' file checks (the changed paths of each plugin, which the
+ * next site data sync reports).
  */
 final class Inventory {
 
 	/**
-	 * Fields of a plugin or theme left out of the result: long text that a
-	 * comparison does not need, and that would push a large site's result
-	 * past the size the API takes.
+	 * Fields of a plugin or theme left out of the result: long text and the
+	 * file checks, which a comparison does not need, and that would push a
+	 * large site's result past the size the API takes.
 	 */
-	private const LEFT_OUT = [ 'description' ];
+	private const LEFT_OUT = [ 'description', 'files' ];
 
 	/**
 	 * For tests: gives the site data. Health\Controller::get_site_data()
