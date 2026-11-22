@@ -125,8 +125,14 @@ trait RollbackUpgrade {
 		$this->rollback_version = $version;
 		$this->rollback_working = [];
 
-		$this->strings['process_success'] = sprintf( 'The older version of the %s is in place.', $this->rollback_kind() );
-		$this->strings['process_failed']  = sprintf( 'The rollback of the %s failed.', $this->rollback_kind() );
+		// WordPress's update messages speak of the update and the latest
+		// version; a rollback puts an older one in place.
+		$this->strings['downloading_package'] = sprintf( 'Downloading the older version from %s&#8230;', '<span class="code pre">%s</span>' );
+		$this->strings['unpack_package']      = 'Unpacking the older version&#8230;';
+		$this->strings['installing_package']  = 'Installing the older version&#8230;';
+		$this->strings['remove_old']          = sprintf( 'Removing the installed version of the %s&#8230;', $this->rollback_kind() );
+		$this->strings['process_success']     = sprintf( 'The older version of the %s is in place.', $this->rollback_kind() );
+		$this->strings['process_failed']      = sprintf( 'The rollback of the %s failed.', $this->rollback_kind() );
 
 		return $this->upgrade_entries();
 	}
