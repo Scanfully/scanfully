@@ -226,7 +226,7 @@ final class JobRunTest extends TestCase {
 		$this->assertStringNotContainsString( 'frag', $clean );
 		$this->assertStringNotContainsString( ABSPATH, $clean );
 		$this->assertStringContainsString( 'https://updates.scanfully.com/…/pro.zip', $clean, 'scheme, host and the last path segment only' );
-		$this->assertStringContainsString( './wp-content/upgrade/pro.tmp', $clean );
+		$this->assertStringContainsString( 'wp-content/upgrade/pro.tmp', $clean );
 	}
 
 	public function test_a_url_keeps_only_its_scheme_host_and_last_segment(): void {

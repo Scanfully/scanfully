@@ -29,8 +29,14 @@ if ( ! defined( 'YEAR_IN_SECONDS' ) ) {
 if ( ! defined( 'ARRAY_A' ) ) {
 	define( 'ARRAY_A', 'ARRAY_A' );
 }
+// The test fixtures' wp-content folder, inside this checkout: one shared
+// folder in the system's temporary folder would let two checkouts' runs at
+// the same time move each other's fixtures.
+if ( ! defined( 'WP_CONTENT_DIR' ) ) {
+	define( 'WP_CONTENT_DIR', ABSPATH . 'wp-content' );
+}
 if ( ! defined( 'WP_PLUGIN_DIR' ) ) {
-	define( 'WP_PLUGIN_DIR', ABSPATH . 'wp-content/plugins' );
+	define( 'WP_PLUGIN_DIR', WP_CONTENT_DIR . '/plugins' );
 }
 if ( ! defined( 'SCANFULLY_VERSION' ) ) {
 	define( 'SCANFULLY_VERSION', '0.0.0-test' );

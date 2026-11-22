@@ -42,9 +42,6 @@ final class CapabilitiesTest extends TestCase {
 		Functions\when( 'get_users' )->justReturn( [] );
 		// A site that is not connected, unless a test connects it.
 		Functions\when( 'get_option' )->justReturn( false );
-		if ( ! defined( 'WP_CONTENT_DIR' ) ) {
-			define( 'WP_CONTENT_DIR', sys_get_temp_dir() . '/scanfully-capabilities-content' );
-		}
 		$GLOBALS['wp_version'] = '7.1.3';
 	}
 

@@ -296,6 +296,9 @@ abstract class SiteTestCase extends TestCase {
 	public function write_plugin( string $slug, string $version ): void {
 		if ( ! is_dir( WP_PLUGIN_DIR . '/' . $slug ) ) {
 			mkdir( WP_PLUGIN_DIR . '/' . $slug );
+		}
+		// Also a folder an interrupted run left: it is listed and removed.
+		if ( ! in_array( $slug, $this->made_plugins, true ) ) {
 			$this->made_plugins[] = $slug;
 		}
 		file_put_contents( WP_PLUGIN_DIR . "/$slug/$slug.php", "<?php\n/**\n * Plugin Name: Fixture $slug\n * Version: $version\n */\n" );
