@@ -15,7 +15,8 @@ namespace Scanfully\Health;
  * has a package to download for it, the host the package comes from, its
  * requirements and whether WordPress updates it by itself; WordPress core
  * with its latest release and the latest release of its own major line; and
- * how many translation updates wait.
+ * how many translation updates wait. Per plugin also whether its files differ
+ * from wordpress.org's copy of its version (see PluginChecksums).
  *
  * Everything comes from WordPress's own update transients and the plugin
  * and theme headers, as the Updates screen shows them: no request of our
@@ -39,7 +40,7 @@ final class Inventory {
 	 * @param string               $plugin_path The plugin's file, relative to the plugins folder.
 	 * @param array<string, mixed> $headers     The plugin's headers, as get_plugins() returns them.
 	 *
-	 * @return array{package: bool|null, source: string|null, requires_php: string|null, requires_wp: string|null, update_requires_php: string|null, update_requires_wp: string|null, auto_update: bool|null}
+	 * @return array{package: bool|null, source: string|null, requires_php: string|null, requires_wp: string|null, update_requires_php: string|null, update_requires_wp: string|null, auto_update: bool|null, files: array|null}
 	 */
 	public static function plugin_fields( $updates, string $plugin_path, array $headers ): array {
 		$update = self::update_entry( $updates, $plugin_path );
@@ -50,6 +51,9 @@ final class Inventory {
 				'requires_php' => self::text( $headers['RequiresPHP'] ?? null ),
 				'requires_wp' => self::text( $headers['RequiresWP'] ?? null ),
 				'auto_update' => self::auto_update( 'plugin', $plugin_path, self::plugin_payload( $updates, $plugin_path, $headers ) ),
+				// Whether the files differ from wordpress.org's copy of this
+				// version; null when unknown.
+				'files' => PluginChecksums::report( $plugin_path, trim( (string) ( $headers['Version'] ?? '' ) ) ),
 			]
 		);
 	}

@@ -349,13 +349,15 @@ function scanfully_uninstall_network_connection(): void {
 /**
  * Delete the network options Scanfully Manage keeps outside the connection:
  * the temporary copies a plugin or theme rollback noted for clean-up (as
- * Manage\Rollbacks::PENDING_OPTION). On a single site they are options like
- * any other and go with them.
+ * Manage\Rollbacks::PENDING_OPTION), and the results of the plugin file
+ * checks (as Health\PluginChecksums::OPTION). On a single site they are
+ * options like any other and go with them.
  *
  * @return void
  */
 function scanfully_uninstall_network_options(): void {
 	delete_site_option( 'scanfully_manage_rollback_backups' );
+	delete_site_option( 'scanfully_plugin_checksums' );
 }
 
 scanfully_uninstall_mu_plugin();

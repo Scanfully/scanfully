@@ -446,6 +446,49 @@ final class InventoryTest extends TestCase {
 		$this->assertContains( 'theme:parent-theme|1.1||5.9', $seen );
 	}
 
+	public function test_the_plugins_report_their_file_checks(): void {
+		$this->options['scanfully_plugin_checksums'] = [
+			'akismet/akismet.php' => [
+				'slug'    => 'akismet',
+				'version' => '5.3',
+				'result'  => [
+					'checked_at'    => 1800000000,
+					'changed'       => 2,
+					'missing'       => 0,
+					'added'         => 3,
+					'changed_paths' => [ 'akismet.php', 'class.akismet.php' ],
+				],
+			],
+			'premium/premium.php' => [
+				'slug'    => 'premium',
+				'version' => '1.9',
+				'result'  => [ 'checked_at' => 1800000000 ],
+			],
+		];
+		$plugins = $this->plugins(
+			[
+				'akismet/akismet.php' => $this->header( 'Akismet', '5.3' ),
+				'premium/premium.php' => $this->header( 'Premium', '2.0' ),
+				'hello.php'           => $this->header( 'Hello Dolly', '1.7.2' ),
+			]
+		);
+
+		$this->assertSame(
+			[
+				'checked_at'    => '2027-01-15T08:00:00+00:00',
+				'version'       => '5.3',
+				'changed'       => 2,
+				'missing'       => 0,
+				'added'         => 3,
+				'changed_paths' => [ 'akismet.php', 'class.akismet.php' ],
+			],
+			$plugins['akismet']['files']
+		);
+		$this->assertNull( $plugins['premium']['files'], 'checked for another version' );
+		$this->assertArrayHasKey( 'files', $plugins['hello'] );
+		$this->assertNull( $plugins['hello']['files'] );
+	}
+
 	public function test_core_minor_and_development_options(): void {
 		$this->options['auto_update_core_minor'] = 'disabled';
 		$this->assertSame( 'none', Inventory::core()['auto_update'], 'Minor updates switched off, major ones not on.' );

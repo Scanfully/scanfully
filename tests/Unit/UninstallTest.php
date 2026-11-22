@@ -352,6 +352,24 @@ final class UninstallTest extends TestCase {
 		$this->assertSame( 1, $this->blog );
 	}
 
+	public function test_a_site_forgets_its_plugin_file_checks(): void {
+		$this->options[1]['scanfully_plugin_checksums'] = [ 'akismet/akismet.php' => [ 'version' => '5.3' ] ];
+
+		$this->uninstall();
+
+		$this->assertSame( [], $this->left( 1 ) );
+	}
+
+	public function test_a_network_forgets_its_plugin_file_checks(): void {
+		$this->multisite          = true;
+		$this->options[1]['home'] = 'https://network.test';
+		$this->site_options       = [ 'scanfully_plugin_checksums' => [ 'akismet/akismet.php' => [ 'version' => '5.3' ] ] ];
+
+		$this->uninstall();
+
+		$this->assertSame( [], $this->site_options );
+	}
+
 	public function test_the_network_itself_revokes_its_connection_and_each_site_its_own(): void {
 		$this->multisite          = true;
 		$this->options[1]['home'] = 'https://network.test';

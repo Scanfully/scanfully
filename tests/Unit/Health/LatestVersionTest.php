@@ -38,6 +38,7 @@ final class LatestVersionTest extends TestCase {
 		Functions\when( 'is_plugin_active' )->justReturn( true );
 		// The inventory's fields (InventoryTest covers them).
 		Functions\when( 'wp_is_auto_update_enabled_for_type' )->justReturn( false );
+		Functions\when( 'get_site_option' )->justReturn( [] );
 		Functions\when( 'wp_parse_url' )->alias( 'parse_url' );
 		Functions\when( 'wp_parse_args' )->alias(
 			static function ( $args, $defaults = [] ) {
