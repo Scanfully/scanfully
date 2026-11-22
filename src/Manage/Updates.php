@@ -30,6 +30,11 @@ use Scanfully\Main;
  * never installed, whether the job asks for it or WordPress offers it: the
  * job fails as not_available. Versions compare as releases, so 5.2 is 5.2.0.
  *
+ * Before a plugin or theme update replaces the files, the version on disk is
+ * kept as an encrypted backup on the site (Backups), so a rollback can bring
+ * back that exact copy; the result's backup field says whether it was kept,
+ * of which version, or why not.
+ *
  * The Scanfully plugin updates itself the same way, with what OwnUpdate
  * adds: never through a symbolic link, with every class of the plugin
  * loaded before the upgrader replaces its files, and with the site checked
@@ -102,6 +107,24 @@ final class Updates extends Action {
 		$active  = is_plugin_active( $file );
 		$network = $active && is_multisite() && is_plugin_active_for_network( $file );
 
+		// An encrypted backup of the version on disk, so a rollback can bring
+		// back this exact copy; never of the Scanfully plugin itself.
+		$backup = [];
+		if ( ! $own ) {
+			$backup = [
+				'backup' => Backups::keep(
+					'plugin',
+					dirname( $file ),
+					$previous,
+					WP_PLUGIN_DIR . '/' . dirname( $file ),
+					$run,
+					static function () use ( $file ): string {
+						return self::plugin_version( $file );
+					}
+				),
+			];
+		}
+
 		// The Scanfully plugin updating itself: the rest of this job runs on
 		// the classes in memory, never on the new files; the site is checked
 		// before the update to compare with after it; and the update guard
@@ -140,14 +163,14 @@ final class Updates extends Action {
 			} else {
 				$failure['message'] .= $guard_note;
 			}
-			self::fail( $failure, $previous, $after, $skin, $run, $started );
+			self::fail( $failure, $previous, $after, $skin, $run, $started, $backup );
 		}
 		if ( null !== $back ) {
 			$back['message'] .= $guard_note;
-			self::fail( $back, $previous, $after, $skin, $run, $started );
+			self::fail( $back, $previous, $after, $skin, $run, $started, $backup );
 		}
 		if ( ! self::same_version( $after, $offered ) ) {
-			self::fail( self::wrong_version( $offered, $after ), $previous, $after, $skin, $run, $started );
+			self::fail( self::wrong_version( $offered, $after ), $previous, $after, $skin, $run, $started, $backup );
 		}
 		if ( $own && null !== $before ) {
 			$crash = OwnUpdate::check_after( $before, $file, $previous, $after, $run );
@@ -162,7 +185,7 @@ final class Updates extends Action {
 			UpdateGuard::release( $run->id() );
 		}
 
-		return self::partial( $previous, $after, $skin->messages(), $run, $started );
+		return self::partial( $previous, $after, $skin->messages(), $run, $started, $backup );
 	}
 
 	/**
@@ -209,6 +232,21 @@ final class Updates extends Action {
 			return $current;
 		}
 
+		// An encrypted backup of the version on disk, so a rollback can bring
+		// back this exact copy.
+		$backup = [
+			'backup' => Backups::keep(
+				'theme',
+				$stylesheet,
+				$previous,
+				get_theme_root( $stylesheet ) . '/' . $stylesheet,
+				$run,
+				static function () use ( $stylesheet ): string {
+					return self::theme_version( $stylesheet );
+				}
+			),
+		];
+
 		$skin   = new UpgraderSkin( $run );
 		$result = self::upgrader( 'theme', $skin )->upgrade( $stylesheet );
 		$after  = self::theme_version( $stylesheet );
@@ -217,13 +255,13 @@ final class Updates extends Action {
 			if ( '' === $after ) {
 				$failure['message'] .= ' The theme\'s files are missing after the failed update.';
 			}
-			self::fail( $failure, $previous, $after, $skin, $run, $started );
+			self::fail( $failure, $previous, $after, $skin, $run, $started, $backup );
 		}
 		if ( ! self::same_version( $after, $offered ) ) {
-			self::fail( self::wrong_version( $offered, $after ), $previous, $after, $skin, $run, $started );
+			self::fail( self::wrong_version( $offered, $after ), $previous, $after, $skin, $run, $started, $backup );
 		}
 
-		return self::partial( $previous, $after, $skin->messages(), $run, $started );
+		return self::partial( $previous, $after, $skin->messages(), $run, $started, $backup );
 	}
 
 	/**

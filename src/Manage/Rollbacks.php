@@ -23,10 +23,13 @@ use Scanfully\Main;
  * version by now changes nothing and fails as not_available, and so does a
  * version that is not older than the installed one. A site at the version
  * asked for already has nothing to do. The package comes from wordpress.org
- * (WordPressOrg: the exact version, never trunk, over HTTPS only) or from a
+ * (WordPressOrg: the exact version, never trunk, over HTTPS only), from a
  * ZIP uploaded to Scanfully (Package: pinned by its SHA-256, and its one
- * folder must be the installed folder). A backup kept on the site is not in
- * this version of the plugin.
+ * folder must be the installed folder) or from an encrypted backup the site
+ * kept when a Manage change replaced that version (Backups: decrypted to a
+ * temporary ZIP and checked against its SHA-256). Before the replace, the
+ * version on disk is backed up the same way, so the rollback can be undone
+ * with the exact copy too.
  *
  * The replace runs as WordPress runs an update, with its temporary backup
  * (PluginRollbackUpgrader, ThemeRollbackUpgrader), so the update event names
@@ -119,10 +122,13 @@ final class Rollbacks extends Action {
 			return $current;
 		}
 
+		$on_disk         = static function () use ( $file ): string {
+			return self::plugin_version( $file );
+		};
 		$package         = self::package( 'plugin', $folder, $job, $installed, $run, $started, $extra );
 		$extra['source'] = $package['source'];
 		try {
-			return self::replace_plugin( $file, $package['package'], $installed, $active, $network, $job, $run, $started, $extra );
+			return self::replace_plugin( $file, $package['package'], $installed, $active, $network, $job, $run, $started, $extra, $on_disk );
 		} finally {
 			if ( '' !== $package['file'] ) {
 				Package::remove( $package['file'] );
@@ -163,10 +169,13 @@ final class Rollbacks extends Action {
 			return $current;
 		}
 
+		$on_disk         = static function () use ( $stylesheet ): string {
+			return self::theme_version( $stylesheet );
+		};
 		$package         = self::package( 'theme', $stylesheet, $job, $installed, $run, $started, $extra );
 		$extra['source'] = $package['source'];
 		try {
-			return self::replace_theme( $stylesheet, $package['package'], $installed, $in_use, $job, $run, $started, $extra );
+			return self::replace_theme( $stylesheet, $package['package'], $installed, $in_use, $job, $run, $started, $extra, $on_disk );
 		} finally {
 			if ( '' !== $package['file'] ) {
 				Package::remove( $package['file'] );
@@ -178,26 +187,28 @@ final class Rollbacks extends Action {
 	 * Replace a plugin with the package, switch it on again when it was on,
 	 * check the site, and clean up WordPress's temporary copy.
 	 *
-	 * @param string $file      The plugin file.
-	 * @param string $package   The package: a URL, or a local file.
-	 * @param string $installed The version before.
-	 * @param bool   $active    Whether it was switched on.
-	 * @param bool   $network   Whether it was switched on network-wide.
-	 * @param array  $job       The job's parameters, checked.
-	 * @param JobRun $run       The run.
-	 * @param float  $started   When the action started.
-	 * @param array  $extra     The result fields of a rollback.
+	 * @param string   $file      The plugin file.
+	 * @param string   $package   The package: a URL, or a local file.
+	 * @param string   $installed The version before.
+	 * @param bool     $active    Whether it was switched on.
+	 * @param bool     $network   Whether it was switched on network-wide.
+	 * @param array    $job       The job's parameters, checked.
+	 * @param JobRun   $run       The run.
+	 * @param float    $started   When the action started.
+	 * @param array    $extra     The result fields of a rollback.
+	 * @param callable $on_disk   Answers the plugin's version on disk.
 	 *
 	 * @return array The result.
 	 * @throws JobFailed When the rollback did not happen, or was undone.
 	 */
-	private static function replace_plugin( string $file, string $package, string $installed, bool $active, bool $network, array $job, JobRun $run, float $started, array $extra ): array {
-		$folder  = dirname( $file );
-		$version = $job['version'];
-		$now     = static function () use ( $extra, $file ): array {
+	private static function replace_plugin( string $file, string $package, string $installed, bool $active, bool $network, array $job, JobRun $run, float $started, array $extra, callable $on_disk ): array {
+		$folder          = dirname( $file );
+		$version         = $job['version'];
+		$before          = self::ready( 'plugins', $folder, $active, $run );
+		$extra['backup'] = Backups::keep( 'plugin', $folder, $installed, WP_PLUGIN_DIR . '/' . $folder, $run, $on_disk );
+		$now             = static function () use ( $extra, $file ): array {
 			return array_merge( $extra, [ 'active' => is_plugin_active( $file ) ] );
 		};
-		$before  = self::ready( 'plugins', $folder, $active, $run );
 
 		$skin = new UpgraderSkin( $run );
 		try {
@@ -254,6 +265,8 @@ final class Rollbacks extends Action {
 			}
 			$extra['auto_update_turned_off'] = self::auto_update_off( 'auto_update_plugins', $file, $job['auto_update_off'], 'plugin', $run );
 			$extra['active']                 = is_plugin_active( $file );
+			// A backup this rollback read is live on disk now.
+			Backups::rolled_back( 'plugin', $folder );
 
 			return self::partial( $installed, $after, $skin->messages(), $run, $started, $extra );
 		} finally {
@@ -265,22 +278,24 @@ final class Rollbacks extends Action {
 	 * Replace a theme with the package, check the site when it uses the
 	 * theme, and clean up WordPress's temporary copy.
 	 *
-	 * @param string $stylesheet The stylesheet.
-	 * @param string $package    The package: a URL, or a local file.
-	 * @param string $installed  The version before.
-	 * @param bool   $in_use     Whether the site uses the theme, itself or as the parent of its theme.
-	 * @param array  $job        The job's parameters, checked.
-	 * @param JobRun $run        The run.
-	 * @param float  $started    When the action started.
-	 * @param array  $extra      The result fields of a rollback.
+	 * @param string   $stylesheet The stylesheet.
+	 * @param string   $package    The package: a URL, or a local file.
+	 * @param string   $installed  The version before.
+	 * @param bool     $in_use     Whether the site uses the theme, itself or as the parent of its theme.
+	 * @param array    $job        The job's parameters, checked.
+	 * @param JobRun   $run        The run.
+	 * @param float    $started    When the action started.
+	 * @param array    $extra      The result fields of a rollback.
+	 * @param callable $on_disk    Answers the theme's version on disk.
 	 *
 	 * @return array The result.
 	 * @throws JobFailed When the rollback did not happen, or was undone.
 	 */
-	private static function replace_theme( string $stylesheet, string $package, string $installed, bool $in_use, array $job, JobRun $run, float $started, array $extra ): array {
-		$version = $job['version'];
-		$root    = get_theme_root( $stylesheet );
-		$before  = self::ready( 'themes', $stylesheet, $in_use, $run );
+	private static function replace_theme( string $stylesheet, string $package, string $installed, bool $in_use, array $job, JobRun $run, float $started, array $extra, callable $on_disk ): array {
+		$version         = $job['version'];
+		$root            = get_theme_root( $stylesheet );
+		$before          = self::ready( 'themes', $stylesheet, $in_use, $run );
+		$extra['backup'] = Backups::keep( 'theme', $stylesheet, $installed, $root . '/' . $stylesheet, $run, $on_disk );
 
 		$skin = new UpgraderSkin( $run );
 		try {
@@ -328,6 +343,8 @@ final class Rollbacks extends Action {
 				}
 			}
 			$extra['auto_update_turned_off'] = self::auto_update_off( 'auto_update_themes', $stylesheet, $job['auto_update_off'], 'theme', $run );
+			// A backup this rollback read is live on disk now.
+			Backups::rolled_back( 'theme', $stylesheet );
 
 			return self::partial( $installed, $after, $skin->messages(), $run, $started, $extra );
 		} finally {
@@ -484,8 +501,15 @@ final class Rollbacks extends Action {
 					'file'    => $download['file'],
 				];
 			}
-			// A backup kept on the site: this version of the plugin keeps none.
-			throw new JobFailed( 'not_supported', sprintf( 'This version of the Scanfully plugin keeps no backups of plugins and themes, so it cannot roll the %s back from one.', $kind ) );
+			// A backup the site kept: the backup stays until the job ends,
+			// and its decrypted ZIP goes on every way out.
+			$zip = Backups::restore( $kind, $folder, $job['version'], $run );
+
+			return [
+				'package' => $zip,
+				'source'  => 'backup',
+				'file'    => $zip,
+			];
 		} catch ( JobFailed $e ) {
 			throw new JobFailed( $e->error_class(), $e->getMessage(), [] !== $e->result() ? $e->result() : self::partial( $installed, $installed, [], $run, $started, $extra ) );
 		}

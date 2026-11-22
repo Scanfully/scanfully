@@ -39,6 +39,7 @@ final class ScheduleEventsTest extends TestCase {
 	public function test_missing_jobs_are_scheduled_as_unique( string $context ): void {
 		Functions\when( $context )->justReturn( true );
 		Functions\when( 'as_has_scheduled_action' )->justReturn( false );
+		Functions\when( 'is_multisite' )->justReturn( false );
 
 		$unique_flags = [];
 		Functions\when( 'as_schedule_recurring_action' )->alias(
@@ -56,8 +57,28 @@ final class ScheduleEventsTest extends TestCase {
 
 		Controller::schedule_events();
 
-		$this->assertCount( 8, $unique_flags );
+		$this->assertCount( 9, $unique_flags );
+		$this->assertArrayHasKey( Controller::ACTION_CLEANUP_BACKUPS, $unique_flags, 'the daily clean-up of the backups' );
 		$this->assertSame( [ true ], array_values( array_unique( $unique_flags ) ), 'Every job must be scheduled as unique.' );
+	}
+
+	public function test_on_a_network_only_the_main_site_cleans_the_backups_up(): void {
+		Functions\when( 'is_admin' )->justReturn( true );
+		Functions\when( 'as_has_scheduled_action' )->justReturn( false );
+		Functions\when( 'as_schedule_single_action' )->justReturn( 1 );
+		Functions\when( 'is_multisite' )->justReturn( true );
+		Functions\when( 'is_main_site' )->justReturn( false );
+		$hooks = [];
+		Functions\when( 'as_schedule_recurring_action' )->alias(
+			static function ( $timestamp, $interval, $hook ) use ( &$hooks ) {
+				$hooks[] = $hook;
+				return 1;
+			}
+		);
+
+		Controller::schedule_events();
+
+		$this->assertNotContains( Controller::ACTION_CLEANUP_BACKUPS, $hooks );
 	}
 
 	/**

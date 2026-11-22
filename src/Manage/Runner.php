@@ -73,7 +73,7 @@ class Runner {
 	/**
 	 * Result fields never dropped to fit the size.
 	 */
-	private const KEPT_FIELDS = [ 'previous_version', 'new_version', 'activity_event_ids', 'duration_ms', 'slug', 'stylesheet', 'source', 'active', 'previous_theme', 'auto_update_turned_off' ];
+	private const KEPT_FIELDS = [ 'previous_version', 'new_version', 'activity_event_ids', 'duration_ms', 'slug', 'stylesheet', 'source', 'active', 'previous_theme', 'auto_update_turned_off', 'backup' ];
 
 	/**
 	 * The actions this plugin version runs, by name: the callable takes the

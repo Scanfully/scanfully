@@ -518,6 +518,9 @@ class Controller {
 			'capabilities' => Capabilities::get(),
 			// Whether PHP errors are caught, and from before plugins load.
 			'php_errors' => \Scanfully\Errors\Controller::status(),
+			// The encrypted backups of plugins and themes Scanfully Manage
+			// keeps on the site: kind, slug, version, size and dates only.
+			'backups' => \Scanfully\Manage\Backups::report(),
 		];
 		$data = self::with_subsites( $data );
 		$data = self::without_copied_capabilities( $data );
