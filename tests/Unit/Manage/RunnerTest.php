@@ -43,10 +43,12 @@ final class RunnerTest extends TestCase {
 		Functions\when( 'wp_parse_url' )->alias( 'parse_url' );
 		Functions\when( 'is_multisite' )->justReturn( false );
 		Functions\when( 'wp_json_encode' )->alias( 'json_encode' );
+		$GLOBALS['wp_version'] = '7.1.3';
 	}
 
 	protected function tearDown(): void {
 		Inventory::$source = null;
+		unset( $GLOBALS['wp_version'] );
 		parent::tearDown();
 	}
 
@@ -102,11 +104,48 @@ final class RunnerTest extends TestCase {
 	}
 
 	public function test_the_actions_are_listed_for_the_capabilities_report(): void {
-		$this->assertSame( [ 'ping', 'update_plugin', 'update_theme', 'update_core', 'update_translations', 'install_plugin', 'install_theme', 'install_plugin_upload', 'install_theme_upload', 'activate_plugin', 'deactivate_plugin', 'switch_theme', 'delete_plugin', 'delete_theme' ], Runner::actions( true ) );
+		$this->assertSame( [ 'ping', 'update_plugin', 'update_theme', 'update_core', 'update_translations', 'install_plugin', 'install_theme', 'install_plugin_upload', 'install_theme_upload', 'activate_plugin', 'deactivate_plugin', 'switch_theme', 'delete_plugin', 'delete_theme', 'rollback_plugin', 'rollback_theme' ], Runner::actions( true ) );
 		$this->assertSame( [ 'ping', 'activate_plugin', 'deactivate_plugin', 'switch_theme' ], Runner::actions( false ), 'where WordPress cannot change files, only what needs no files' );
 		$this->assertTrue( Runner::knows( 'update_translations' ) );
 		$this->assertTrue( Runner::knows( 'ping' ) );
 		$this->assertFalse( Runner::knows( 'reboot' ) );
+	}
+
+	public function test_rollbacks_are_offered_only_from_wordpress_6_3(): void {
+		$GLOBALS['wp_version'] = '6.3';
+		$this->assertContains( 'rollback_plugin', Runner::actions( true ) );
+		$this->assertContains( 'rollback_theme', Runner::actions( true ) );
+		$this->assertNotContains( 'rollback_plugin', Runner::actions( false ), 'a rollback changes files' );
+
+		$GLOBALS['wp_version'] = '6.2.2';
+		$this->assertNotContains( 'rollback_plugin', Runner::actions( true ), 'WordPress keeps no temporary backup before 6.3' );
+		$this->assertNotContains( 'rollback_theme', Runner::actions( true ) );
+		$this->assertContains( 'update_plugin', Runner::actions( true ) );
+		$this->assertTrue( Runner::knows( 'rollback_plugin' ), 'the plugin knows the action' );
+
+		unset( $GLOBALS['wp_version'] );
+		$this->assertNotContains( 'rollback_plugin', Runner::actions( true ), 'not when the version is unknown' );
+	}
+
+	public function test_a_rollback_on_an_older_wordpress_is_not_supported_and_runs_nothing(): void {
+		$GLOBALS['wp_version'] = '6.2.2';
+
+		$result = $this->run_job(
+			[
+				'id'     => 'a1a1a1a1-1111-4111-8111-111111111111',
+				'action' => 'rollback_plugin',
+				'params' => [
+					'slug'     => 'classic-editor',
+					'version'  => '1.6.7',
+					'expected' => '1.7.0',
+					'source'   => 'wordpress.org',
+				],
+			]
+		);
+
+		$this->assertSame( 'failed', $result['state'] );
+		$this->assertSame( 'not_supported', $result['error']['class'] );
+		$this->assertSame( 'The action "rollback_plugin" needs WordPress 6.3 or later; the site runs WordPress 6.2.2.', $result['error']['message'] );
 	}
 
 	public function test_a_failure_keeps_its_class_and_a_long_message_is_cut(): void {
@@ -260,7 +299,7 @@ final class RunnerTest extends TestCase {
 				$refused = Runner::run( [ 'action' => 'activate_plugin' ], $beat, fn(): int => $this->now, $registry );
 				$this->assertSame( 'multisite_refused', $refused['error']['class'], 'activating acts per site of the network' );
 				$this->assertSame( 'succeeded', Runner::run( [ 'action' => 'delete_plugin' ], $beat, fn(): int => $this->now, $registry )['state'] );
-				$this->assertSame( [ 'ping', 'update_plugin', 'update_theme', 'update_core', 'update_translations', 'install_plugin', 'install_theme', 'install_plugin_upload', 'install_theme_upload', 'delete_plugin', 'delete_theme' ], Runner::actions( true ) );
+				$this->assertSame( [ 'ping', 'update_plugin', 'update_theme', 'update_core', 'update_translations', 'install_plugin', 'install_theme', 'install_plugin_upload', 'install_theme_upload', 'delete_plugin', 'delete_theme', 'rollback_plugin', 'rollback_theme' ], Runner::actions( true ) );
 			}
 		);
 		$this->assertSame( [ 'delete_plugin' ], $ran );

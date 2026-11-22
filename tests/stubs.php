@@ -70,6 +70,36 @@ namespace {
 		}
 	}
 
+	if ( ! class_exists( 'Plugin_Upgrader' ) ) {
+		/**
+		 * Stub of WordPress' plugin upgrader, so the rollback upgrader that
+		 * extends it loads. It never runs in the unit suite.
+		 */
+		class Plugin_Upgrader extends WP_Upgrader {
+			/**
+			 * The plugin data of the package check_package() read.
+			 *
+			 * @var array
+			 */
+			public $new_plugin_data = [];
+		}
+	}
+
+	if ( ! class_exists( 'Theme_Upgrader' ) ) {
+		/**
+		 * Stub of WordPress' theme upgrader, so the rollback upgrader that
+		 * extends it loads. It never runs in the unit suite.
+		 */
+		class Theme_Upgrader extends WP_Upgrader {
+			/**
+			 * The theme data of the package check_package() read.
+			 *
+			 * @var array
+			 */
+			public $new_theme_data = [];
+		}
+	}
+
 	if ( ! class_exists( 'WP_Upgrader_Skin' ) ) {
 		/**
 		 * Stub of WordPress' upgrader skin: keeps the result it is given.

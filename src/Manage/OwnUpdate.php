@@ -40,6 +40,9 @@ namespace Scanfully\Manage;
  *
  * What PHP stopping halfway leaves behind is for the update guard (see
  * UpdateGuard): nothing after that point runs here.
+ *
+ * A rollback of another plugin or theme (Rollbacks) checks the site the same
+ * way (scrape() and check_change()).
  */
 final class OwnUpdate {
 
@@ -157,11 +160,50 @@ final class OwnUpdate {
 	 * @return array{class: string, message: string, settled: bool}|null The failure, with whether the plugin is known to be back in order; null when the update stands.
 	 */
 	public static function check_after( array $before, string $file, string $previous, string $new, JobRun $run ): ?array {
+		return self::check_change(
+			$before,
+			[
+				'what'       => 'the Scanfully plugin',
+				'change'     => 'update',
+				'version'    => 'the new version',
+				'loads'      => 'The site loads with the new version of Scanfully.',
+				'unrestored' => '; its update guard tries again on the site within a few minutes',
+			],
+			$previous,
+			$new,
+			static function () use ( $file ): ?string {
+				return null !== self::$restorer ? call_user_func( self::$restorer, $file ) : self::roll_back( $file );
+			},
+			$run
+		);
+	}
+
+	/**
+	 * Check the site after WordPress put another version of a plugin or
+	 * theme in place (an update, a rollback): when it stops with a PHP error,
+	 * or answers a server error to every page load, where it loaded before
+	 * the change, put the version before it back. A check without an answer
+	 * is tried once more; a site that could not be checked before or after
+	 * keeps the change, as nothing is known then.
+	 *
+	 * @param array    $before   The check before the change, as scrape() answers.
+	 * @param array    $words    The change in words: what (the Scanfully plugin), change (update), version (the new version), loads (the log line when the site loads), unrestored (added after a version that could not be put back).
+	 * @param string   $previous The version before the change.
+	 * @param string   $new      The version the change put in place.
+	 * @param callable $restore  Puts the version before back; answers null, or what went wrong.
+	 * @param JobRun   $run      The run.
+	 *
+	 * @return array{class: string, message: string, settled: bool}|null The failure, with whether the site is known to be back in order; null when the change stands.
+	 */
+	public static function check_change( array $before, array $words, string $previous, string $new, callable $restore, JobRun $run ): ?array {
+		$what    = (string) ( $words['what'] ?? '' );
+		$change  = (string) ( $words['change'] ?? '' );
+		$version = (string) ( $words['version'] ?? '' );
 		if ( 'ok' !== ( $before['state'] ?? '' ) ) {
 			$run->log(
 				'fatal' === ( $before['state'] ?? '' )
-					? 'Scanfully did not check the site with the new version: the site stopped with a PHP error before the update too.'
-					: sprintf( 'Scanfully did not check the site with the new version: it could not check it before the update (%s).', (string) ( $before['reason'] ?? '' ) )
+					? sprintf( 'Scanfully did not check the site with %1$s: the site stopped with a PHP error before the %2$s too.', $version, $change )
+					: sprintf( 'Scanfully did not check the site with %1$s: it could not check it before the %2$s (%3$s).', $version, $change, (string) ( $before['reason'] ?? '' ) )
 			);
 			return null;
 		}
@@ -173,27 +215,27 @@ final class OwnUpdate {
 			$run->beat();
 		}
 		if ( 'ok' === $after['state'] ) {
-			$run->log( 'The site loads with the new version of Scanfully.' );
+			$run->log( (string) ( $words['loads'] ?? '' ) );
 			return null;
 		}
 		$code = (int) ( $after['code'] ?? 0 );
 		if ( 'fatal' !== $after['state'] && $code < 500 ) {
-			$run->log( sprintf( 'Scanfully could not check the site with the new version: %s.', (string) ( $after['reason'] ?? '' ) ) );
+			$run->log( sprintf( 'Scanfully could not check the site with %1$s: %2$s.', $version, (string) ( $after['reason'] ?? '' ) ) );
 			return null;
 		}
 
 		// A PHP error WordPress's check names, or a server error on every
-		// page load where the site loaded before the update: an error before
+		// page load where the site loaded before the change: an error before
 		// WordPress's check starts (in a must-use plugin of the new version,
 		// say) gives no name.
 		$stopped = 'fatal' === $after['state']
-			? sprintf( 'Version %1$s of the Scanfully plugin stopped with a PHP error when the site loaded it: %2$s', $new, self::describe( $after['error'] ?? [] ) )
-			: sprintf( 'With version %1$s of the Scanfully plugin the site answered %2$d (a server error) to every page load, where it loaded before the update.', $new, $code );
-		$problem = null !== self::$restorer ? call_user_func( self::$restorer, $file ) : self::roll_back( $file );
+			? sprintf( 'Version %1$s of %2$s stopped with a PHP error when the site loaded it: %3$s', $new, $what, self::describe( $after['error'] ?? [] ) )
+			: sprintf( 'With version %1$s of %2$s the site answered %3$d (a server error) to every page load, where it loaded before the %4$s.', $new, $what, $code, $change );
+		$problem = $restore();
 		if ( null !== $problem ) {
 			return [
 				'class'   => 'fatal',
-				'message' => sprintf( '%1$s Scanfully could not put version %2$s back (%3$s); its update guard tries again on the site within a few minutes.', $stopped, $previous, $problem ),
+				'message' => sprintf( '%1$s Scanfully could not put version %2$s back (%3$s)%4$s.', $stopped, $previous, $problem, (string) ( $words['unrestored'] ?? '' ) ),
 				'settled' => false,
 			];
 		}
@@ -244,7 +286,7 @@ final class OwnUpdate {
 	 * @return string
 	 */
 	private static function backup( string $file ): string {
-		return rtrim( (string) WP_CONTENT_DIR, '/\\' ) . '/upgrade-temp-backup/plugins/' . dirname( $file );
+		return TempBackup::local( 'plugins', dirname( $file ) );
 	}
 
 	/**
@@ -256,28 +298,7 @@ final class OwnUpdate {
 	 * @return string|null What went wrong; null when the backup is back.
 	 */
 	private static function roll_back( string $file ): ?string {
-		global $wp_filesystem;
-		if ( ! is_object( $wp_filesystem ) || ! function_exists( 'move_dir' ) ) {
-			return 'this WordPress version keeps no backup during an update';
-		}
-		$slug = dirname( $file );
-		$src  = $wp_filesystem->wp_content_dir() . 'upgrade-temp-backup/plugins/' . $slug;
-		$dest = trailingslashit( (string) $wp_filesystem->find_folder( WP_PLUGIN_DIR ) ) . $slug;
-		if ( ! $wp_filesystem->is_dir( $src ) ) {
-			return 'WordPress\'s backup of it is not there';
-		}
-		if ( $wp_filesystem->is_dir( $dest ) && ! $wp_filesystem->delete( $dest, true ) ) {
-			return 'the new version\'s files could not be removed';
-		}
-		$moved = move_dir( $src, $dest, true );
-		if ( is_wp_error( $moved ) ) {
-			return 'the backup could not be moved back: ' . $moved->get_error_message();
-		}
-		if ( function_exists( 'wp_opcache_invalidate_directory' ) ) {
-			wp_opcache_invalidate_directory( WP_PLUGIN_DIR . '/' . $slug );
-		}
-
-		return null;
+		return TempBackup::restore( 'plugins', dirname( $file ), WP_PLUGIN_DIR );
 	}
 
 	/**
