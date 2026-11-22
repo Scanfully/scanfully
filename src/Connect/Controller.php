@@ -191,7 +191,7 @@ class Controller {
 		delete_transient( $key );
 		?>
 		<div class="scanfully-connect-notice scanfully-connect-notice-error">
-			<p><?php esc_html_e( 'The site is disconnected, but Scanfully did not confirm that it ended the connection, for example because Scanfully could not be reached, so the old connection may still work there. Connecting the site again ends it. If you are done with Scanfully on this site, also disconnect the site in your Scanfully dashboard, under Site settings.', 'scanfully' ); ?></p>
+			<p><?php esc_html_e( 'The site is disconnected, but Scanfully did not confirm that it ended the connection, for example because Scanfully could not be reached, so the old connection may still work there. Connecting the site again ends it. If you are done with Scanfully on this site, delete the site in your Scanfully dashboard under Site settings (Delete my website), which ends the connection and also removes the history of the site in Scanfully.', 'scanfully' ); ?></p>
 		</div>
 		<?php
 	}
