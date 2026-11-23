@@ -9,6 +9,8 @@
 
 namespace Scanfully\Tests\Unit\Manage;
 
+use Brain\Monkey\Actions;
+use Brain\Monkey\Filters;
 use Brain\Monkey\Functions;
 use Scanfully\Manage\Backups;
 use Scanfully\Manage\JobFailed;
@@ -104,6 +106,14 @@ final class RollbacksTest extends SiteTestCase {
 	 * @var array<int, array{0: string, 1: bool, 2: bool}>
 	 */
 	private array $activations = [];
+
+	/**
+	 * The update events the rollback reported itself: the data, tagged, and
+	 * whether the site was in maintenance mode then.
+	 *
+	 * @var array<int, array{data: mixed, maintenance: bool}>
+	 */
+	private array $reported = [];
 
 	protected function setUp(): void {
 		parent::setUp();
@@ -738,6 +748,73 @@ final class RollbacksTest extends SiteTestCase {
 		$this->assertNoCopyLeft( 'plugins', 'classic-editor' );
 	}
 
+	/**
+	 * Catch the update events the rollback itself reports (in reported),
+	 * each tagged as the plugin's event system tags it while the job runs.
+	 *
+	 * @param string $action scanfully_plugin_updated or scanfully_theme_updated.
+	 */
+	private function catch_reports( string $action ): void {
+		Actions\expectDone( $action )->zeroOrMoreTimes()->whenHappen(
+			function ( array $data ) use ( $action ): void {
+				$this->reported[] = [
+					'data'        => $this->run->tag_event( $data, 'scanfully_plugin_updated' === $action ? 'PluginUpdate' : 'ThemeUpdate' ),
+					'maintenance' => $this->in_maintenance(),
+				];
+			}
+		);
+	}
+
+	public function test_the_version_put_back_after_a_php_error_is_reported_as_a_return_from_the_older_version(): void {
+		$this->checks = [ [ 'state' => 'ok' ], self::FATAL, [ 'state' => 'ok' ] ];
+		$this->catch_reports( 'scanfully_plugin_updated' );
+		Filters\expectApplied( 'upgrader_install_package_result' )->never();
+
+		$e = $this->failure( fn() => Rollbacks::plugin( $this->params(), static function (): void {}, $this->run ) );
+
+		$this->assertSame( 'fatal', $e->error_class() );
+		$this->assertCount( 1, $this->reported, 'one event more than the rollback\'s own: the return' );
+		$data = $this->reported[0]['data'];
+		$this->assertSame( '1.7.0', $data['version'], 'the version back in place, read from its files' );
+		$this->assertSame( '1.6.7', $data['old_version'], 'the version that stopped the site' );
+		$this->assertSame( self::PLUGIN, $data['slug'] );
+		$this->assertTrue( $data['restored'] );
+		$this->assertSame( self::JOB, $data['manage_job_id'], 'tagged with the job, as the rollback\'s own event' );
+		$this->assertFalse( $this->reported[0]['maintenance'], 'reported once the site is out of maintenance mode' );
+		$this->assertCount( 2, $e->result()['activity_event_ids'], 'the result lists the rollback and the return' );
+		$this->assertSame( $data['activity_id'], $e->result()['activity_event_ids'][1], 'the return comes after the rollback' );
+	}
+
+	public function test_a_version_before_that_could_not_be_put_back_reports_no_return(): void {
+		$this->checks = [ [ 'state' => 'ok' ], self::FATAL ];
+		$this->catch_reports( 'scanfully_plugin_updated' );
+		Functions\when( 'move_dir' )->justReturn( new \WP_Error( 'move_dir_failed', 'Could not move the folder.' ) );
+
+		$e = $this->failure( fn() => Rollbacks::plugin( $this->params(), static function (): void {}, $this->run ) );
+
+		$this->assertSame( 'fatal', $e->error_class() );
+		$this->assertStringContainsString( 'Scanfully could not put version 1.7.0 back', $e->getMessage() );
+		$this->assertCount( 0, $this->reported, 'the job\'s failure says it: no return to report' );
+		$this->assertCount( 1, $e->result()['activity_event_ids'], 'only the rollback\'s own event' );
+	}
+
+	public function test_a_put_back_whose_files_say_another_version_reports_no_return(): void {
+		$this->checks = [ [ 'state' => 'ok' ], self::FATAL, [ 'state' => 'ok' ] ];
+		$this->catch_reports( 'scanfully_plugin_updated' );
+		Functions\when( 'move_dir' )->alias(
+			function ( string $from, string $to ): bool {
+				rename( $from, $to );
+				$this->write_plugin( 'classic-editor', '1.6.9' );
+				return true;
+			}
+		);
+
+		$e = $this->failure( fn() => Rollbacks::plugin( $this->params(), static function (): void {}, $this->run ) );
+
+		$this->assertSame( 'fatal', $e->error_class() );
+		$this->assertCount( 0, $this->reported, 'only a put-back that left the version before on disk is a return' );
+	}
+
 	public function test_a_site_that_was_broken_before_keeps_the_older_version(): void {
 		$this->checks = [ self::FATAL ];
 
@@ -843,6 +920,32 @@ final class RollbacksTest extends SiteTestCase {
 		$this->assertStringStartsWith( 'Version 2.0.0 of the theme stopped with a PHP error', $e->getMessage() );
 		$this->assertSame( '2.1.0', $this->theme_version_of( 'blocksy' ) );
 		$this->assertNoCopyLeft( 'themes', 'blocksy' );
+	}
+
+	public function test_the_theme_version_put_back_after_a_php_error_is_reported_as_a_return(): void {
+		$this->options['stylesheet'] = 'blocksy';
+		$this->checks                = [ [ 'state' => 'ok' ], self::FATAL ];
+		$this->catch_reports( 'scanfully_theme_updated' );
+
+		$e = $this->failure( fn() => Rollbacks::theme( $this->theme_params(), static function (): void {}, $this->run ) );
+
+		$this->assertSame( 'fatal', $e->error_class() );
+		$this->assertCount( 1, $this->reported );
+		$data = $this->reported[0]['data'];
+		$this->assertSame( [ '2.1.0', '2.0.0', 'blocksy', true, self::JOB ], [ $data['version'], $data['old_version'], $data['slug'], $data['restored'], $data['manage_job_id'] ] );
+		$this->assertCount( 2, $e->result()['activity_event_ids'] );
+	}
+
+	public function test_a_theme_version_before_that_could_not_be_put_back_reports_no_return(): void {
+		$this->options['stylesheet'] = 'blocksy';
+		$this->checks                = [ [ 'state' => 'ok' ], self::FATAL ];
+		$this->catch_reports( 'scanfully_theme_updated' );
+		Functions\when( 'move_dir' )->justReturn( new \WP_Error( 'move_dir_failed', 'Could not move the folder.' ) );
+
+		$e = $this->failure( fn() => Rollbacks::theme( $this->theme_params(), static function (): void {}, $this->run ) );
+
+		$this->assertStringContainsString( 'Scanfully could not put version 2.1.0 back', $e->getMessage() );
+		$this->assertCount( 0, $this->reported );
 	}
 
 	public function test_a_failed_theme_replace_puts_the_version_before_back(): void {
