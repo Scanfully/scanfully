@@ -23,6 +23,8 @@ use Yoast\WPTestUtils\BrainMonkey\TestCase;
  */
 abstract class SiteTestCase extends TestCase {
 
+	use UpgraderHooks;
+
 	protected const JOB = 'b2b2b2b2-2222-4222-8222-222222222222';
 
 	/**
@@ -171,7 +173,8 @@ abstract class SiteTestCase extends TestCase {
 			'stylesheet' => 'twentyfive',
 			'template'   => 'twentyfive',
 		];
-		$this->run     = new JobRun( self::JOB, null, $this->tmp . '/.maintenance' );
+		$this->run     = new JobRun( self::JOB, null, $this->maintenance_file() );
+		$this->keep_upgrader_hooks();
 
 		Inventory::$source = fn(): array => [
 			'plugins'      => array_map(
@@ -227,6 +230,8 @@ abstract class SiteTestCase extends TestCase {
 			}
 		);
 		Functions\when( 'get_option' )->alias( fn( string $name ) => $this->options[ $name ] ?? false );
+		Functions\when( 'get_stylesheet' )->alias( fn() => $this->options['stylesheet'] ?? '' );
+		Functions\when( 'get_template' )->alias( fn() => $this->options['template'] ?? '' );
 		Functions\when( 'switch_theme' )->alias(
 			function ( string $stylesheet ): void {
 				$this->options['stylesheet'] = $stylesheet;
@@ -315,6 +320,15 @@ abstract class SiteTestCase extends TestCase {
 		}
 		$this->remove( $this->tmp );
 		parent::tearDown();
+	}
+
+	/**
+	 * The maintenance file of the test's runs.
+	 *
+	 * @return string
+	 */
+	public function maintenance_file(): string {
+		return $this->tmp . '/.maintenance';
 	}
 
 	/**
@@ -439,6 +453,14 @@ final class FakeInstaller {
 	public string $installed = '';
 
 	/**
+	 * Whether WordPress's upgrader leaves maintenance mode to the caller, as
+	 * in a bulk update.
+	 *
+	 * @var bool
+	 */
+	public bool $bulk = false;
+
+	/**
 	 * Constructor.
 	 *
 	 * @param string       $kind The kind.
@@ -475,6 +497,17 @@ final class FakeInstaller {
 	public function rollback( string $item, string $package, array $args = [] ) {
 		$this->site->rollbacks[] = [ $this->kind, $item, $package, $args ];
 		return ( $this->site->rollback )( $this->kind, $item, $package, $this, $args );
+	}
+
+	/**
+	 * WordPress's maintenance switch.
+	 *
+	 * @param bool $enable Whether to turn it on.
+	 *
+	 * @return void
+	 */
+	public function maintenance_mode( bool $enable ): void {
+		$this->site->maintenance_mode( $enable );
 	}
 
 	/**

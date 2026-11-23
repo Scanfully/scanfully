@@ -35,12 +35,16 @@ use Scanfully\Main;
  * The replace runs as WordPress runs an update, with its temporary backup
  * (PluginRollbackUpgrader, ThemeRollbackUpgrader), so the update event names
  * the lower version and carries the job id. When the replace fails and the
- * files are gone, the backup goes back at once. A plugin that is switched on,
- * or a theme the site uses (itself or as the parent of its theme), is
- * checked on the site's home page before and after, as the Scanfully plugin
- * checks its own update (OwnUpdate): when the older version stops the site
- * with a PHP error where the site loaded before, the version before goes back
- * and the job fails as fatal.
+ * files are gone, the backup goes back at once. While the files of a plugin
+ * or theme the site loads are replaced, the site shows WordPress's
+ * maintenance page (Maintenance), so a request that starts meanwhile never
+ * loads a half-replaced folder; it is off again before the site check. A
+ * plugin that is switched on, or a theme the site uses (itself or as the
+ * parent of its theme), is checked on the site's home page before and after,
+ * as the Scanfully plugin checks its own update (OwnUpdate): when the older
+ * version stops the site with a PHP error where the site loaded before, the
+ * version before goes back, again behind the maintenance page, and the job
+ * fails as fatal.
  *
  * Old code must not stay on the site longer than WordPress itself keeps it:
  * once the check passed or the version before is back, WordPress's temporary
@@ -211,13 +215,19 @@ final class Rollbacks extends Action {
 			return array_merge( $extra, [ 'active' => is_plugin_active( $file ) ] );
 		};
 
-		$skin = new UpgraderSkin( $run );
+		$skin        = new UpgraderSkin( $run );
+		$upgrader    = self::upgrader( 'plugin_rollback', $skin );
+		$maintenance = Maintenance::plugin( $file, $run );
+		$maintenance->watch( $upgrader );
 		try {
-			$result   = self::upgrader( 'plugin_rollback', $skin )->rollback( $file, $package, [ 'version' => $version ] );
+			$result   = $upgrader->rollback( $file, $package, [ 'version' => $version ] );
 			$replaced = true === $result;
 			$note     = $replaced ? '' : self::put_back( 'plugin', 'plugins', $folder, WP_PLUGIN_DIR, $installed, self::plugin_version( $file ), $run );
 			$after    = self::plugin_version( $file );
 			$back     = self::restore_plugin( $file, $active, $network, $replaced, $version, $installed, $run, 'rollback' );
+			// The files are in place, or the version before is back: the
+			// site check below needs the real home page.
+			$maintenance->end();
 			if ( ! $replaced ) {
 				$failure = self::failure_of( $result, $skin, 'rollback' );
 				if ( '' !== $note ) {
@@ -243,8 +253,13 @@ final class Rollbacks extends Action {
 					self::words( 'plugin', $after ),
 					$installed,
 					$after,
-					static function () use ( $folder ): ?string {
-						return TempBackup::restore( 'plugins', $folder, WP_PLUGIN_DIR );
+					static function () use ( $folder, $maintenance ): ?string {
+						return $maintenance->during(
+							static function () use ( $folder ): ?string {
+								return TempBackup::restore( 'plugins', $folder, WP_PLUGIN_DIR );
+							},
+							'the version before was put back'
+						);
 					},
 					$run
 				);
@@ -271,6 +286,7 @@ final class Rollbacks extends Action {
 
 			return self::partial( $installed, $after, $skin->messages(), $run, $started, $extra );
 		} finally {
+			$maintenance->end();
 			self::settle( 'plugins', $folder, $run );
 		}
 	}
@@ -298,12 +314,18 @@ final class Rollbacks extends Action {
 		$before          = self::ready( 'themes', $stylesheet, $in_use, $run );
 		$extra['backup'] = Backups::skip_rollback( 'theme', $stylesheet, $installed, $run, $on_disk );
 
-		$skin = new UpgraderSkin( $run );
+		$skin        = new UpgraderSkin( $run );
+		$upgrader    = self::upgrader( 'theme_rollback', $skin );
+		$maintenance = Maintenance::theme( $stylesheet, $run );
+		$maintenance->watch( $upgrader );
 		try {
-			$result   = self::upgrader( 'theme_rollback', $skin )->rollback( $stylesheet, $package, [ 'version' => $version ] );
+			$result   = $upgrader->rollback( $stylesheet, $package, [ 'version' => $version ] );
 			$replaced = true === $result;
 			$note     = $replaced ? '' : self::put_back( 'theme', 'themes', $stylesheet, $root, $installed, self::theme_version( $stylesheet ), $run );
 			$after    = self::theme_version( $stylesheet );
+			// The files are in place, or the version before is back: the
+			// site check below needs the real home page.
+			$maintenance->end();
 			if ( ! $replaced ) {
 				$failure = self::failure_of( $result, $skin, 'rollback' );
 				if ( '' !== $note ) {
@@ -323,8 +345,13 @@ final class Rollbacks extends Action {
 					self::words( 'theme', $after ),
 					$installed,
 					$after,
-					static function () use ( $stylesheet, $root ): ?string {
-						return TempBackup::restore( 'themes', $stylesheet, $root );
+					static function () use ( $stylesheet, $root, $maintenance ): ?string {
+						return $maintenance->during(
+							static function () use ( $stylesheet, $root ): ?string {
+								return TempBackup::restore( 'themes', $stylesheet, $root );
+							},
+							'the version before was put back'
+						);
 					},
 					$run
 				);
@@ -349,6 +376,7 @@ final class Rollbacks extends Action {
 
 			return self::partial( $installed, $after, $skin->messages(), $run, $started, $extra );
 		} finally {
+			$maintenance->end();
 			self::settle( 'themes', $stylesheet, $run );
 		}
 	}

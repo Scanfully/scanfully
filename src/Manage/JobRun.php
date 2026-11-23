@@ -13,9 +13,10 @@ namespace Scanfully\Manage;
  * guard that leaves the site clean on every way out, a PHP fatal included.
  *
  * On the way out the run removes the WordPress maintenance file when the job
- * put it there, runs the clean-up tasks its action registered (re-enabling a
- * plugin the upgrader switched off, for example), and releases the site's
- * run lock. When PHP stops in the middle of the job (a fatal error, a plugin
+ * put it there (Maintenance switches it around a replace; this is the safety
+ * net), runs the clean-up tasks its action registered (re-enabling a plugin
+ * the upgrader switched off, for example), and releases the site's run
+ * lock. When PHP stops in the middle of the job (a fatal error, a plugin
  * calling exit, the time limit), a shutdown handler does the same and leaves
  * the job's ledger row with a failed result that the next pull reports.
  */
@@ -160,6 +161,25 @@ final class JobRun {
 	public function arm(): void {
 		register_shutdown_function( [ $this, 'shutdown' ] );
 		add_filter( 'scanfully_event_data', [ $this, 'tag_event' ], 10, 2 );
+	}
+
+	/**
+	 * The maintenance file WordPress writes, or '' outside of WordPress.
+	 *
+	 * @return string
+	 */
+	public function maintenance_file(): string {
+		return $this->maintenance_file;
+	}
+
+	/**
+	 * Whether the maintenance file was there before the job started: then it
+	 * is someone else's, and the job leaves it as it is.
+	 *
+	 * @return bool
+	 */
+	public function maintenance_before(): bool {
+		return $this->maintenance_before;
 	}
 
 	/**

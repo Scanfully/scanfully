@@ -11,10 +11,10 @@ namespace Scanfully\Manage;
  * WordPress's theme upgrader with one more method, rollback(): it puts a
  * package of an older version of an installed theme in place of it, the way
  * upgrade() puts the version WordPress's update check offers. Same folder,
- * the maintenance mode an update of the theme in use gets, and WordPress's
- * temporary backup (since WordPress 6.3), which puts the old folder back
- * when the replace fails. WordPress reports it as an update, so the update
- * event names both versions.
+ * and WordPress's temporary backup (since WordPress 6.3), which puts the old
+ * folder back when the replace fails; the job switches maintenance mode
+ * (Maintenance). WordPress reports it as an update, so the update event
+ * names both versions.
  *
  * WordPress's install() with overwrite_package would also replace the
  * theme, but keeps no temporary backup and reports an install: it is never
