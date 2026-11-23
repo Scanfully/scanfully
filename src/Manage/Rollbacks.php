@@ -7,6 +7,7 @@
 
 namespace Scanfully\Manage;
 
+use Scanfully\Events\Controller as Events;
 use Scanfully\Main;
 
 // phpcs:disable WordPress.Security.EscapeOutput.ExceptionNotEscaped -- A JobFailed message is never printed: it is posted to the API as JSON, cleaned by Failure::clean(), and HTML escaping would garble it.
@@ -44,7 +45,13 @@ use Scanfully\Main;
  * as the Scanfully plugin checks its own update (OwnUpdate): when the older
  * version stops the site with a PHP error where the site loaded before, the
  * version before goes back, again behind the maintenance page, and the job
- * fails as fatal.
+ * fails as fatal. That move goes through no upgrader, so no update event
+ * names it: once the version before is back on disk, the rollback reports
+ * the return itself, as an update event from the version that stopped the
+ * site to the version back in place, marked restored
+ * (Events\Controller::plugin_restored(), theme_restored()), so the activity
+ * log does not leave the site at the older version. When it could not be
+ * put back, nothing more is reported: the job's failure says so.
  *
  * Old code must not stay on the site longer than WordPress itself keeps it:
  * once the check passed or the version before is back, WordPress's temporary
@@ -248,23 +255,29 @@ final class Rollbacks extends Action {
 				self::fail( self::wrong_version( $version, $after, 'rollback' ), $installed, $after, $skin, $run, $started, $now() );
 			}
 			if ( null !== $before ) {
-				$crash = OwnUpdate::check_change(
+				$restored = false;
+				$crash    = OwnUpdate::check_change(
 					$before,
 					self::words( 'plugin', $after ),
 					$installed,
 					$after,
-					static function () use ( $folder, $maintenance ): ?string {
-						return $maintenance->during(
+					static function () use ( $folder, $maintenance, &$restored ): ?string {
+						$problem  = $maintenance->during(
 							static function () use ( $folder ): ?string {
 								return TempBackup::restore( 'plugins', $folder, WP_PLUGIN_DIR );
 							},
 							'the version before was put back'
 						);
+						$restored = null === $problem;
+						return $problem;
 					},
 					$run
 				);
 				if ( null !== $crash ) {
 					$back = self::restore_plugin( $file, $active, $network, false, $version, $installed, $run, 'rollback' );
+					if ( $restored && self::same_version( self::plugin_version( $file ), $installed ) ) {
+						Events::plugin_restored( $file, $after );
+					}
 					self::fail(
 						[
 							'class'   => 'fatal',
@@ -340,22 +353,28 @@ final class Rollbacks extends Action {
 				self::fail( self::wrong_version( $version, $after, 'rollback' ), $installed, $after, $skin, $run, $started, $extra );
 			}
 			if ( null !== $before ) {
-				$crash = OwnUpdate::check_change(
+				$restored = false;
+				$crash    = OwnUpdate::check_change(
 					$before,
 					self::words( 'theme', $after ),
 					$installed,
 					$after,
-					static function () use ( $stylesheet, $root, $maintenance ): ?string {
-						return $maintenance->during(
+					static function () use ( $stylesheet, $root, $maintenance, &$restored ): ?string {
+						$problem  = $maintenance->during(
 							static function () use ( $stylesheet, $root ): ?string {
 								return TempBackup::restore( 'themes', $stylesheet, $root );
 							},
 							'the version before was put back'
 						);
+						$restored = null === $problem;
+						return $problem;
 					},
 					$run
 				);
 				if ( null !== $crash ) {
+					if ( $restored && self::same_version( self::theme_version( $stylesheet ), $installed ) ) {
+						Events::theme_restored( $stylesheet, $after );
+					}
 					self::fail(
 						[
 							'class'   => 'fatal',
