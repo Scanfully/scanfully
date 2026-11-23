@@ -34,9 +34,17 @@ final class OwnUpdateTest extends TestCase {
 	 */
 	private $loader = null;
 
+	/**
+	 * Whether the test made the fixtures' wp-content folder.
+	 *
+	 * @var bool
+	 */
+	private bool $made_content = false;
+
 	protected function setUp(): void {
 		parent::setUp();
-		$this->tmp = sys_get_temp_dir() . '/scanfully-own-update-' . uniqid( '', true );
+		$this->tmp          = sys_get_temp_dir() . '/scanfully-own-update-' . uniqid( '', true );
+		$this->made_content = ! is_dir( WP_CONTENT_DIR );
 		mkdir( $this->tmp, 0777, true );
 	}
 
@@ -48,6 +56,9 @@ final class OwnUpdateTest extends TestCase {
 			spl_autoload_unregister( $this->loader );
 		}
 		$this->remove( $this->tmp );
+		if ( $this->made_content ) {
+			$this->remove( WP_CONTENT_DIR );
+		}
 		parent::tearDown();
 	}
 

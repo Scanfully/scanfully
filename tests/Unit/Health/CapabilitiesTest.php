@@ -26,11 +26,25 @@ final class CapabilitiesTest extends TestCase {
 	 */
 	private $dir;
 
+	/**
+	 * Whether the test made the fixtures' wp-content folder.
+	 *
+	 * @var bool
+	 */
+	private bool $made_content = false;
+
 	protected function set_up(): void {
 		parent::set_up();
 
 		$this->dir = sys_get_temp_dir() . '/scanfully-capabilities-' . uniqid( '', true );
 		mkdir( $this->dir );
+		// The backups' check needs a writable wp-content, as every site has.
+		// The fixtures' folder is there only while a test needs it: in a
+		// fresh checkout no test before this one made it.
+		$this->made_content = ! is_dir( WP_CONTENT_DIR );
+		if ( $this->made_content ) {
+			mkdir( WP_CONTENT_DIR, 0777, true );
+		}
 		unset( $GLOBALS['scanfully_test_action_scheduler'] );
 
 		Functions\when( 'wp_is_file_mod_allowed' )->justReturn( true );
@@ -51,6 +65,9 @@ final class CapabilitiesTest extends TestCase {
 		\Scanfully\Manage\Backups::$extensions = null;
 		unset( $GLOBALS['scanfully_test_action_scheduler'], $GLOBALS['wp_version'] );
 		$this->remove( $this->dir );
+		if ( $this->made_content ) {
+			$this->remove( WP_CONTENT_DIR );
+		}
 		parent::tear_down();
 	}
 
