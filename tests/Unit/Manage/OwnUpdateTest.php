@@ -34,9 +34,17 @@ final class OwnUpdateTest extends TestCase {
 	 */
 	private $loader = null;
 
+	/**
+	 * Whether the test made the fixtures' wp-content folder.
+	 *
+	 * @var bool
+	 */
+	private bool $made_content = false;
+
 	protected function setUp(): void {
 		parent::setUp();
-		$this->tmp = sys_get_temp_dir() . '/scanfully-own-update-' . uniqid( '', true );
+		$this->tmp          = sys_get_temp_dir() . '/scanfully-own-update-' . uniqid( '', true );
+		$this->made_content = ! is_dir( WP_CONTENT_DIR );
 		mkdir( $this->tmp, 0777, true );
 	}
 
@@ -48,6 +56,9 @@ final class OwnUpdateTest extends TestCase {
 			spl_autoload_unregister( $this->loader );
 		}
 		$this->remove( $this->tmp );
+		if ( $this->made_content ) {
+			$this->remove( WP_CONTENT_DIR );
+		}
 		parent::tearDown();
 	}
 
@@ -171,6 +182,34 @@ final class OwnUpdateTest extends TestCase {
 			unlink( $link );
 		}
 		$this->assertDirectoryExists( $this->tmp . '/checkout', 'the linked folder is left alone' );
+	}
+
+	public function test_a_request_of_the_site_check_starts_no_wp_cron(): void {
+		add_action( 'init', 'wp_cron' );
+		$_REQUEST['wp_scrape_key']   = 'k';
+		$_REQUEST['wp_scrape_nonce'] = 'n';
+
+		try {
+			OwnUpdate::no_cron_in_check();
+		} finally {
+			unset( $_REQUEST['wp_scrape_key'], $_REQUEST['wp_scrape_nonce'] );
+		}
+
+		$this->assertFalse( has_action( 'init', 'wp_cron' ), 'WordPress schedules no WP-Cron spawn in this request' );
+	}
+
+	public function test_any_other_request_starts_wp_cron_as_usual(): void {
+		add_action( 'init', 'wp_cron' );
+		OwnUpdate::no_cron_in_check();
+		$this->assertSame( 10, has_action( 'init', 'wp_cron' ), 'no scrape parameters' );
+
+		$_REQUEST['wp_scrape_key'] = 'k';
+		try {
+			OwnUpdate::no_cron_in_check();
+		} finally {
+			unset( $_REQUEST['wp_scrape_key'] );
+		}
+		$this->assertSame( 10, has_action( 'init', 'wp_cron' ), 'the key without the nonce is not WordPress\'s check' );
 	}
 
 	public function test_a_real_folder_is_updated(): void {

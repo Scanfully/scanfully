@@ -84,6 +84,21 @@ final class RollbacksTest extends SiteTestCase {
 	private array $temp_files = [];
 
 	/**
+	 * The folders move_dir() moved: from, to, and whether the site was in
+	 * maintenance mode then.
+	 *
+	 * @var array<int, array{0: string, 1: string, 2: bool}>
+	 */
+	private array $moves = [];
+
+	/**
+	 * Whether the maintenance file was there at each site check.
+	 *
+	 * @var bool[]
+	 */
+	private array $checked_in_maintenance = [];
+
+	/**
 	 * The calls of activate_plugin(): file, network-wide, silent.
 	 *
 	 * @var array<int, array{0: string, 1: bool, 2: bool}>
@@ -105,7 +120,8 @@ final class RollbacksTest extends SiteTestCase {
 
 		Functions\when( 'trailingslashit' )->alias( static fn( string $path ): string => rtrim( $path, '/\\' ) . '/' );
 		Functions\when( 'move_dir' )->alias(
-			static function ( string $from, string $to ): bool {
+			function ( string $from, string $to ): bool {
+				$this->moves[] = [ $from, $to, $this->in_maintenance() ];
 				if ( ! is_dir( dirname( $to ) ) ) {
 					mkdir( dirname( $to ), 0777, true );
 				}
@@ -121,6 +137,7 @@ final class RollbacksTest extends SiteTestCase {
 		);
 		OwnUpdate::$scraper = function (): array {
 			++$this->checked;
+			$this->checked_in_maintenance[] = $this->in_maintenance();
 			return array_shift( $this->checks ) ?? [ 'state' => 'ok' ];
 		};
 
@@ -198,20 +215,22 @@ final class RollbacksTest extends SiteTestCase {
 		if ( 'plugin_rollback' === $kind ) {
 			$this->active[ $item ] = false;
 			$this->write_plugin( dirname( $item ), $version );
-			$this->run->tag_event( [ 'slug' => $item ], 'PluginUpdate' );
-			return;
+		} else {
+			$this->write_theme( $item, $version );
 		}
-		$this->write_theme( $item, $version );
-		$this->run->tag_event( [ 'slug' => $item ], 'ThemeUpdate' );
+		$this->upgrader_files_in_place();
+		$this->run->tag_event( [ 'slug' => $item ], 'plugin_rollback' === $kind ? 'PluginUpdate' : 'ThemeUpdate' );
 	}
 
 	/**
-	 * Move a plugin's or theme's folder to WordPress's temporary backup.
+	 * Move a plugin's or theme's folder to WordPress's temporary backup, as
+	 * WordPress's upgrader does once the package passed its checks.
 	 *
 	 * @param string $kind plugin_rollback or theme_rollback.
 	 * @param string $item The plugin file or stylesheet.
 	 */
 	private function to_backup( string $kind, string $item ): void {
+		$this->upgrader_moves_folder();
 		[ $dir, $folder, $live ] = 'plugin_rollback' === $kind
 			? [ 'plugins', dirname( $item ), WP_PLUGIN_DIR . '/' . dirname( $item ) ]
 			: [ 'themes', $item, $this->tmp . '/themes/' . $item ];
@@ -959,6 +978,174 @@ final class RollbacksTest extends SiteTestCase {
 
 		$this->assertSame( 'filesystem', $e->error_class() );
 		$this->assertSame( [], $this->rollbacks );
+	}
+
+	/**
+	 * Assert that the job switched maintenance mode as given and left no
+	 * maintenance file behind.
+	 *
+	 * @param bool[] $calls   The maintenance_mode() calls, in turn.
+	 * @param string $message What is checked.
+	 */
+	private function assertMaintenance( array $calls, string $message = '' ): void {
+		$this->assertSame( $calls, $this->maintenance_calls, $message );
+		$this->assertFalse( $this->in_maintenance(), 'no maintenance file is left' );
+		$this->assertNotContains( true, $this->checked_in_maintenance, 'every site check sees the real home page' );
+	}
+
+	public function test_an_active_plugin_is_replaced_behind_the_maintenance_page(): void {
+		$bulk           = null;
+		$this->rollback = function ( string $kind, string $item, string $package, FakeInstaller $upgrader, array $args ) use ( &$bulk ): bool {
+			$bulk = $upgrader->bulk;
+			$this->replace( $kind, $item, (string) $args['version'] );
+			return true;
+		};
+
+		Rollbacks::plugin( $this->params(), static function (): void {}, $this->run );
+
+		$this->assertSame( [ true ], $this->maintenance_at_replace, 'on when WordPress moves the folder away' );
+		$this->assertMaintenance( [ true, false ] );
+		$this->assertTrue( $bulk, 'WordPress\'s upgrader leaves maintenance mode to the job, as in a bulk update' );
+		$this->assertSame( 2, $this->checked );
+		$this->assertContains( 'The site showed WordPress\'s maintenance page for less than a second while the files were replaced.', $this->run->log_lines() );
+	}
+
+	public function test_a_plugin_wordpress_switched_off_for_the_replace_is_on_again_before_maintenance_mode_ends(): void {
+		$in_maintenance = null;
+		Functions\when( 'activate_plugin' )->alias(
+			function ( string $file ) use ( &$in_maintenance ) {
+				$in_maintenance        = $this->in_maintenance();
+				$this->active[ $file ] = true;
+				return null;
+			}
+		);
+
+		Rollbacks::plugin( $this->params(), static function (): void {}, $this->run );
+
+		$this->assertTrue( $in_maintenance, 'no visitor gets the site without the plugin' );
+		$this->assertMaintenance( [ true, false ], 'and off before the site check' );
+	}
+
+	public function test_a_plugin_that_stays_on_ends_maintenance_mode_as_soon_as_the_files_are_in_place(): void {
+		$after_files    = null;
+		$this->rollback = function ( string $kind, string $item, string $package, FakeInstaller $upgrader, array $args ) use ( &$after_files ): bool {
+			// From WP-Cron WordPress leaves the plugin on for the replace.
+			$this->to_backup( $kind, $item );
+			$this->write_plugin( dirname( $item ), (string) $args['version'] );
+			$this->upgrader_files_in_place();
+			$after_files = $this->in_maintenance();
+			return true;
+		};
+
+		Rollbacks::plugin( $this->params(), static function (): void {}, $this->run );
+
+		$this->assertFalse( $after_files );
+		$this->assertSame( [], $this->activations, 'it was on all along' );
+		$this->assertMaintenance( [ true, false ] );
+	}
+
+	public function test_an_inactive_plugin_is_replaced_without_the_maintenance_page(): void {
+		$this->active = [];
+
+		Rollbacks::plugin( $this->params(), static function (): void {}, $this->run );
+
+		$this->assertSame( [ false ], $this->maintenance_at_replace );
+		$this->assertMaintenance( [], 'the site does not load it' );
+		$this->assertStringNotContainsString( 'maintenance page', implode( ' ', $this->run->log_lines() ) );
+	}
+
+	public function test_on_a_network_every_plugin_is_replaced_behind_the_maintenance_page(): void {
+		$this->active = [];
+		Functions\when( 'is_multisite' )->justReturn( true );
+
+		Rollbacks::plugin( $this->params(), static function (): void {}, $this->run );
+
+		$this->assertSame( [ true ], $this->maintenance_at_replace, 'a site of the network may use it' );
+		$this->assertMaintenance( [ true, false ] );
+	}
+
+	public function test_the_theme_in_use_and_its_parent_are_replaced_behind_the_maintenance_page_and_another_theme_is_not(): void {
+		$this->options['stylesheet'] = 'blocksy';
+		$this->options['template']   = 'blocksy';
+		Rollbacks::theme( $this->theme_params(), static function (): void {}, $this->run );
+		$this->assertMaintenance( [ true, false ], 'the site\'s theme' );
+
+		$this->write_theme( 'blocksy', '2.1.0' );
+		$this->options['stylesheet'] = 'blocksy-child';
+		$this->maintenance_calls     = [];
+		Rollbacks::theme( $this->theme_params(), static function (): void {}, $this->run );
+		$this->assertMaintenance( [ true, false ], 'the parent of the site\'s theme' );
+
+		$this->write_theme( 'blocksy', '2.1.0' );
+		$this->options['template'] = 'twentyfive';
+		$this->maintenance_calls   = [];
+		Rollbacks::theme( $this->theme_params(), static function (): void {}, $this->run );
+		$this->assertMaintenance( [], 'a theme the site does not load' );
+		$this->assertSame( [ true, true, false ], $this->maintenance_at_replace );
+	}
+
+	public function test_a_failed_replace_ends_maintenance_mode_once_the_version_before_is_back(): void {
+		$this->rollback = function ( string $kind, string $item ) {
+			$this->to_backup( $kind, $item );
+			return new \WP_Error( 'copy_failed_copy_dir', 'Could not copy file.' );
+		};
+
+		$e = $this->failure( fn() => Rollbacks::plugin( $this->params(), static function (): void {}, $this->run ) );
+
+		$this->assertSame( 'filesystem', $e->error_class() );
+		$this->assertSame( '1.7.0', $this->version_of( 'classic-editor' ) );
+		$put_back = array_values( array_filter( $this->moves, static fn( array $move ): bool => false !== strpos( $move[0], 'upgrade-temp-backup' ) ) );
+		$this->assertCount( 1, $put_back );
+		$this->assertTrue( $put_back[0][2], 'still on while the version before goes back' );
+		$this->assertMaintenance( [ true, false ] );
+		$this->assertContains( 'The site showed WordPress\'s maintenance page for less than a second while the files were replaced.', $this->run->log_lines() );
+	}
+
+	public function test_a_refused_package_never_turns_maintenance_mode_on(): void {
+		$this->rollback = static fn() => new \WP_Error( 'incompatible_php_required_version', 'The package could not be installed.', 'The PHP version on your server is 7.4, however the uploaded plugin requires 8.1.' );
+
+		$this->failure( fn() => Rollbacks::plugin( $this->params(), static function (): void {}, $this->run ) );
+
+		$this->assertMaintenance( [] );
+	}
+
+	public function test_a_php_error_in_the_middle_of_the_replace_ends_maintenance_mode(): void {
+		$this->rollback = function ( string $kind, string $item ) {
+			$this->to_backup( $kind, $item );
+			throw new \Error( 'Allowed memory size exhausted' );
+		};
+
+		try {
+			Rollbacks::plugin( $this->params(), static function (): void {}, $this->run );
+			$this->fail( 'The error went on.' );
+		} catch ( \Error $e ) {
+			$this->assertSame( 'Allowed memory size exhausted', $e->getMessage() );
+		}
+
+		$this->assertMaintenance( [ true, false ] );
+	}
+
+	public function test_putting_the_version_before_back_after_a_php_error_is_behind_the_maintenance_page_too(): void {
+		$this->checks = [ [ 'state' => 'ok' ], self::FATAL, [ 'state' => 'ok' ] ];
+
+		$this->failure( fn() => Rollbacks::plugin( $this->params(), static function (): void {}, $this->run ) );
+
+		$this->assertSame( '1.7.0', $this->version_of( 'classic-editor' ) );
+		$this->assertSame( 3, $this->checked );
+		$this->assertMaintenance( [ true, false, true, false ], 'the replace, then putting the version before back' );
+		$this->assertContains( 'The site showed WordPress\'s maintenance page for less than a second while the version before was put back.', $this->run->log_lines() );
+	}
+
+	public function test_a_maintenance_file_that_was_there_before_the_job_is_left_as_it_is(): void {
+		file_put_contents( $this->maintenance_file(), '<?php $upgrading = 1234; ?>' );
+		$run = new JobRun( self::JOB, null, $this->maintenance_file() );
+
+		Rollbacks::plugin( $this->params(), static function (): void {}, $run );
+		$run->clean();
+
+		$this->assertSame( [], $this->maintenance_calls, 'never switched by the job' );
+		$this->assertSame( '<?php $upgrading = 1234; ?>', (string) file_get_contents( $this->maintenance_file() ), 'someone else\'s file stays as it was' );
+		unlink( $this->maintenance_file() );
 	}
 
 	/**

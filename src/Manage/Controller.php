@@ -123,6 +123,8 @@ class Controller {
 		add_action( 'scanfully_options_cleared', [ self::class, 'clear' ] );
 		// Backups are only of use through Scanfully Manage.
 		add_action( 'scanfully_options_cleared', [ Backups::class, 'disconnected' ] );
+		// A job's own site check starts no WP-Cron run.
+		OwnUpdate::no_cron_in_check();
 	}
 
 	/**

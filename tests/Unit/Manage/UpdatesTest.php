@@ -30,6 +30,8 @@ use Yoast\WPTestUtils\BrainMonkey\TestCase;
  */
 final class UpdatesTest extends TestCase {
 
+	use UpgraderHooks;
+
 	private const JOB = 'a1a1a1a1-1111-4111-8111-111111111111';
 
 	/**
@@ -117,6 +119,13 @@ final class UpdatesTest extends TestCase {
 	private array $site_options = [];
 
 	/**
+	 * The site's theme and its parent: get_stylesheet() and get_template().
+	 *
+	 * @var array{0: string, 1: string}
+	 */
+	private array $site_theme = [ 'twentyfive', 'twentyfive' ];
+
+	/**
 	 * The autoloader of a test's fixture classes.
 	 *
 	 * @var callable|null
@@ -154,8 +163,11 @@ final class UpdatesTest extends TestCase {
 		$this->upgrade         = static fn() => true;
 		$this->upgrades        = new \ArrayObject();
 		Updates::$upgraders    = function ( string $kind, UpgraderSkin $skin ) {
-			return new FakeUpgrader( $kind, $skin, $this->upgrade, $this->upgrades );
+			return new FakeUpgrader( $kind, $skin, $this->upgrade, $this->upgrades, $this );
 		};
+		$this->keep_upgrader_hooks();
+		Functions\when( 'get_stylesheet' )->alias( fn() => $this->site_theme[0] );
+		Functions\when( 'get_template' )->alias( fn() => $this->site_theme[1] );
 
 		Functions\when( 'wp_is_file_mod_allowed' )->alias( fn() => $this->file_mods );
 		Functions\when( 'get_core_updates' )->alias( fn() => $this->core_offers );
@@ -336,8 +348,17 @@ final class UpdatesTest extends TestCase {
 		];
 	}
 
+	/**
+	 * The maintenance file of the test's runs.
+	 *
+	 * @return string
+	 */
+	public function maintenance_file(): string {
+		return $this->tmp . '/.maintenance';
+	}
+
 	private function job_run(): JobRun {
-		return new JobRun( self::JOB, null, $this->tmp . '/.maintenance' );
+		return new JobRun( self::JOB, null, $this->maintenance_file() );
 	}
 
 	/**
@@ -1022,6 +1043,210 @@ final class UpdatesTest extends TestCase {
 	}
 
 	/**
+	 * WordPress offers an update of the fixture theme to 2.1, and the fake
+	 * upgrader puts it in place as WordPress's would.
+	 */
+	private function offer_and_replace_theme(): void {
+		$this->transients['update_themes'] = (object) [
+			'response' => [
+				'fixture-theme' => [
+					'new_version' => '2.1',
+					'package'     => 'https://downloads.wordpress.org/theme/fixture-theme.2.1.zip',
+				],
+			],
+		];
+		$this->upgrade = function (): bool {
+			$this->upgrader_moves_folder();
+			$this->write_theme( 'fixture-theme', '2.1' );
+			$this->upgrader_files_in_place();
+			return true;
+		};
+	}
+
+	public function test_an_active_plugin_is_updated_behind_the_maintenance_page(): void {
+		$this->offer_plugin( '1.1.0' );
+		$this->active['hello-fixture/hello-fixture.php'] = true;
+		$upgraders                                       = [];
+		$on_when_switched_on                             = null;
+		Functions\when( 'activate_plugin' )->alias(
+			function ( string $file ) use ( &$on_when_switched_on ) {
+				$on_when_switched_on   = $this->in_maintenance();
+				$this->active[ $file ] = true;
+				return null;
+			}
+		);
+		$this->upgrade = function ( string $kind, UpgraderSkin $skin, $file ): bool {
+			// WordPress switches the plugin off outside of WP-Cron.
+			$this->active[ $file ] = false;
+			$this->upgrader_moves_folder();
+			$this->write_plugin( 'hello-fixture', '1.1.0' );
+			$this->upgrader_files_in_place();
+			return true;
+		};
+		Updates::$upgraders = function ( string $kind, UpgraderSkin $skin ) use ( &$upgraders ) {
+			$upgrader = new FakeUpgrader( $kind, $skin, $this->upgrade, $this->upgrades, $this );
+			$upgraders[] = $upgrader;
+			return $upgrader;
+		};
+		$run = $this->job_run();
+
+		Updates::plugin( [ 'slug' => 'hello-fixture' ], static function (): void {}, $run );
+
+		$this->assertSame( [ true ], $this->maintenance_at_replace, 'on when WordPress moves the folder away' );
+		$this->assertSame( [ true, false ], $this->maintenance_calls );
+		$this->assertTrue( $on_when_switched_on, 'on until WordPress\'s switch-off is undone' );
+		$this->assertFalse( $this->in_maintenance() );
+		$this->assertTrue( $upgraders[0]->bulk, 'WordPress\'s upgrader leaves maintenance mode to the job' );
+		$this->assertContains( 'The site showed WordPress\'s maintenance page for less than a second while the files were replaced.', $run->log_lines() );
+	}
+
+	public function test_an_active_plugin_updated_from_wp_cron_ends_maintenance_mode_as_soon_as_the_files_are_in_place(): void {
+		$this->offer_plugin( '1.1.0' );
+		$this->active['hello-fixture/hello-fixture.php'] = true;
+		$after_files                                     = null;
+		$this->upgrade                                   = function () use ( &$after_files ): bool {
+			// From WP-Cron WordPress leaves the plugin on for the update.
+			$this->upgrader_moves_folder();
+			$this->write_plugin( 'hello-fixture', '1.1.0' );
+			$this->upgrader_files_in_place();
+			$after_files = $this->in_maintenance();
+			return true;
+		};
+
+		Updates::plugin( [ 'slug' => 'hello-fixture' ], static function (): void {}, $this->job_run() );
+
+		$this->assertSame( [ true ], $this->maintenance_at_replace );
+		$this->assertFalse( $after_files );
+		$this->assertSame( [], $this->activated );
+		$this->assertSame( [ true, false ], $this->maintenance_calls );
+	}
+
+	public function test_an_inactive_plugin_is_updated_without_the_maintenance_page(): void {
+		$this->offer_plugin( '1.1.0' );
+		$this->upgrade = function (): bool {
+			$this->upgrader_moves_folder();
+			$this->write_plugin( 'hello-fixture', '1.1.0' );
+			$this->upgrader_files_in_place();
+			return true;
+		};
+
+		Updates::plugin( [ 'slug' => 'hello-fixture' ], static function (): void {}, $this->job_run() );
+
+		$this->assertSame( [ false ], $this->maintenance_at_replace );
+		$this->assertSame( [], $this->maintenance_calls );
+	}
+
+	public function test_scanfully_checks_its_new_version_on_the_real_home_page(): void {
+		Functions\when( 'plugin_basename' )->justReturn( 'hello-fixture/hello-fixture.php' );
+		$this->offer_plugin( '1.1.0' );
+		$this->active['hello-fixture/hello-fixture.php'] = true;
+		$checked_in_maintenance                          = [];
+		OwnUpdate::$scraper                              = function () use ( &$checked_in_maintenance ): array {
+			$checked_in_maintenance[] = $this->in_maintenance();
+			return [ 'state' => 'ok' ];
+		};
+		$this->upgrade = function (): bool {
+			$this->upgrader_moves_folder();
+			$this->write_plugin( 'hello-fixture', '1.1.0' );
+			$this->upgrader_files_in_place();
+			return true;
+		};
+
+		Updates::plugin( [ 'slug' => 'hello-fixture' ], static function (): void {}, $this->job_run() );
+
+		$this->assertSame( [ true ], $this->maintenance_at_replace );
+		$this->assertSame( [ false, false ], $checked_in_maintenance, 'checked before and after, never on the maintenance page' );
+	}
+
+	public function test_a_failed_update_of_an_active_plugin_ends_maintenance_mode(): void {
+		$this->offer_plugin( '1.1.0' );
+		$this->active['hello-fixture/hello-fixture.php'] = true;
+		$this->upgrade = function ( string $kind, UpgraderSkin $skin, $file ) {
+			$this->upgrader_moves_folder();
+			return new \WP_Error( 'copy_failed_copy_dir', 'Could not copy file.' );
+		};
+
+		$e = $this->failure( fn() => Updates::plugin( [ 'slug' => 'hello-fixture' ], static function (): void {}, $this->job_run() ) );
+
+		$this->assertSame( 'filesystem', $e->error_class() );
+		$this->assertSame( [ true, false ], $this->maintenance_calls );
+		$this->assertFalse( $this->in_maintenance() );
+	}
+
+	public function test_a_php_error_in_the_middle_of_an_update_ends_maintenance_mode(): void {
+		$this->offer_plugin( '1.1.0' );
+		$this->active['hello-fixture/hello-fixture.php'] = true;
+		$this->upgrade = function () {
+			$this->upgrader_moves_folder();
+			throw new \Error( 'Allowed memory size exhausted' );
+		};
+
+		try {
+			Updates::plugin( [ 'slug' => 'hello-fixture' ], static function (): void {}, $this->job_run() );
+			$this->fail( 'The error went on.' );
+		} catch ( \Error $e ) {
+			$this->assertSame( 'Allowed memory size exhausted', $e->getMessage() );
+		}
+
+		$this->assertSame( [ true, false ], $this->maintenance_calls );
+		$this->assertFalse( $this->in_maintenance() );
+	}
+
+	public function test_the_theme_in_use_and_its_parent_are_updated_behind_the_maintenance_page_and_another_theme_is_not(): void {
+		$this->site_theme = [ 'fixture-theme', 'fixture-theme' ];
+		$this->offer_and_replace_theme();
+		Updates::theme( [ 'stylesheet' => 'fixture-theme' ], static function (): void {}, $this->job_run() );
+		$this->assertSame( [ true, false ], $this->maintenance_calls, 'the site\'s theme' );
+
+		$this->write_theme( 'fixture-theme', '2.0' );
+		$this->site_theme        = [ 'fixture-child', 'fixture-theme' ];
+		$this->maintenance_calls = [];
+		Updates::theme( [ 'stylesheet' => 'fixture-theme' ], static function (): void {}, $this->job_run() );
+		$this->assertSame( [ true, false ], $this->maintenance_calls, 'the parent of the site\'s theme' );
+
+		$this->write_theme( 'fixture-theme', '2.0' );
+		$this->site_theme        = [ 'twentyfive', 'twentyfive' ];
+		$this->maintenance_calls = [];
+		Updates::theme( [ 'stylesheet' => 'fixture-theme' ], static function (): void {}, $this->job_run() );
+		$this->assertSame( [], $this->maintenance_calls, 'a theme the site does not load' );
+
+		$this->write_theme( 'fixture-theme', '2.0' );
+		Functions\when( 'is_multisite' )->justReturn( true );
+		Updates::theme( [ 'stylesheet' => 'fixture-theme' ], static function (): void {}, $this->job_run() );
+		$this->assertSame( [ true, false ], $this->maintenance_calls, 'any theme on a network' );
+
+		$this->assertSame( [ true, true, false, true ], $this->maintenance_at_replace );
+		$this->assertFalse( $this->in_maintenance() );
+	}
+
+	public function test_a_failed_theme_update_ends_maintenance_mode(): void {
+		$this->site_theme = [ 'fixture-theme', 'fixture-theme' ];
+		$this->offer_and_replace_theme();
+		$this->upgrade = function () {
+			$this->upgrader_moves_folder();
+			return new \WP_Error( 'copy_failed_copy_dir', 'Could not copy file.' );
+		};
+
+		$this->failure( fn() => Updates::theme( [ 'stylesheet' => 'fixture-theme' ], static function (): void {}, $this->job_run() ) );
+
+		$this->assertSame( [ true, false ], $this->maintenance_calls );
+		$this->assertFalse( $this->in_maintenance() );
+	}
+
+	public function test_a_core_update_leaves_maintenance_mode_to_wordpress(): void {
+		$this->write_core( '7.1.3' );
+		$this->core_offers = [ self::core_offer( '7.1.4' ) ];
+		$this->upgrade     = function ( string $kind ) {
+			$this->write_core( '7.1.4' );
+			return '7.1.4';
+		};
+
+		Updates::core( [], static function (): void {}, $this->job_run() );
+
+		$this->assertSame( [], $this->maintenance_calls, 'WordPress\'s core upgrader switches it itself' );
+	}
+
+	/**
 	 * A core offer.
 	 *
 	 * @param string $version  The version.
@@ -1262,20 +1487,37 @@ final class FakeUpgrader {
 	private \ArrayObject $calls;
 
 	/**
+	 * The test, which keeps the maintenance file.
+	 *
+	 * @var UpdatesTest
+	 */
+	private UpdatesTest $test;
+
+	/**
+	 * Whether WordPress's upgrader leaves maintenance mode to the caller, as
+	 * in a bulk update.
+	 *
+	 * @var bool
+	 */
+	public bool $bulk = false;
+
+	/**
 	 * Constructor.
 	 *
 	 * @param string       $kind    The kind.
 	 * @param UpgraderSkin $skin    The skin.
 	 * @param callable     $upgrade What to do.
 	 * @param \ArrayObject $calls   The calls.
+	 * @param UpdatesTest  $test    The test.
 	 *
 	 * @phpstan-param \ArrayObject<int, array{0: string, 1: mixed}> $calls
 	 */
-	public function __construct( string $kind, UpgraderSkin $skin, callable $upgrade, \ArrayObject $calls ) {
+	public function __construct( string $kind, UpgraderSkin $skin, callable $upgrade, \ArrayObject $calls, UpdatesTest $test ) {
 		$this->kind    = $kind;
 		$this->skin    = $skin;
 		$this->upgrade = $upgrade;
 		$this->calls   = $calls;
+		$this->test    = $test;
 		// The upgrader's strings, as WordPress's skins read them.
 		$upgrader          = new \WP_Upgrader();
 		$upgrader->strings = [
@@ -1300,6 +1542,17 @@ final class FakeUpgrader {
 			$this->skin->set_result( $result );
 		}
 		return $result;
+	}
+
+	/**
+	 * WordPress's maintenance switch.
+	 *
+	 * @param bool $enable Whether to turn it on.
+	 *
+	 * @return void
+	 */
+	public function maintenance_mode( bool $enable ): void {
+		$this->test->maintenance_mode( $enable );
 	}
 
 	/**

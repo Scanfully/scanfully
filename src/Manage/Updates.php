@@ -33,7 +33,10 @@ use Scanfully\Main;
  * Before a plugin or theme update replaces the files, the version on disk is
  * kept as an encrypted backup on the site (Backups), so a rollback can bring
  * back that exact copy; the result's backup field says whether it was kept,
- * of which version, or why not.
+ * of which version, or why not. While the files of a plugin or theme the
+ * site loads are replaced, the site shows WordPress's maintenance page
+ * (Maintenance), as in WordPress's own bulk updates; WordPress's core
+ * upgrader switches it itself, and translations need none.
  *
  * The Scanfully plugin updates itself the same way, with what OwnUpdate
  * adds: never through a symbolic link, with every class of the plugin
@@ -145,11 +148,20 @@ final class Updates extends Action {
 		}
 		$guard_note = $guarded ? ' Scanfully\'s update guard checks the plugin on the site within a few minutes.' : '';
 
-		$skin     = new UpgraderSkin( $run );
-		$result   = self::upgrader( 'plugin', $skin )->upgrade( $file );
-		$upgraded = true === $result;
-		$after    = self::plugin_version( $file );
-		$back     = self::restore_plugin( $file, $active, $network, $upgraded, $offered, $previous, $run );
+		$skin        = new UpgraderSkin( $run );
+		$upgrader    = self::upgrader( 'plugin', $skin );
+		$maintenance = Maintenance::plugin( $file, $run );
+		$maintenance->watch( $upgrader );
+		try {
+			$result   = $upgrader->upgrade( $file );
+			$upgraded = true === $result;
+			$after    = self::plugin_version( $file );
+			$back     = self::restore_plugin( $file, $active, $network, $upgraded, $offered, $previous, $run );
+		} finally {
+			// The files are in place, or the update failed: the site check
+			// after it needs the real home page.
+			$maintenance->end();
+		}
 		if ( ! $upgraded ) {
 			$failure = self::failure_of( $result, $skin );
 			if ( '' === $after ) {
@@ -247,9 +259,16 @@ final class Updates extends Action {
 			),
 		];
 
-		$skin   = new UpgraderSkin( $run );
-		$result = self::upgrader( 'theme', $skin )->upgrade( $stylesheet );
-		$after  = self::theme_version( $stylesheet );
+		$skin        = new UpgraderSkin( $run );
+		$upgrader    = self::upgrader( 'theme', $skin );
+		$maintenance = Maintenance::theme( $stylesheet, $run );
+		$maintenance->watch( $upgrader );
+		try {
+			$result = $upgrader->upgrade( $stylesheet );
+		} finally {
+			$maintenance->end();
+		}
+		$after = self::theme_version( $stylesheet );
 		if ( true !== $result ) {
 			$failure = self::failure_of( $result, $skin );
 			if ( '' === $after ) {

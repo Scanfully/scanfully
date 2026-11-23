@@ -218,6 +218,33 @@ final class JobRunTest extends TestCase {
 		];
 	}
 
+	public function test_held_heartbeats_send_one_once_they_go_again(): void {
+		$sent = 0;
+		$beat = new \Scanfully\Manage\Heartbeat(
+			static function () use ( &$sent ): bool {
+				++$sent;
+				return true;
+			},
+			0
+		);
+		$beat->start();
+		$sent = 0;
+		$run  = $this->run_for();
+		$run->set_heartbeat( $beat );
+
+		$run->hold_beats( true );
+		$run->beat( true );
+		$run->beat();
+		$this->assertSame( 0, $sent, 'none while held' );
+		$run->hold_beats( false );
+		$this->assertSame( 1, $sent, 'one for those asked for meanwhile' );
+		$run->hold_beats( true );
+		$run->hold_beats( false );
+		$this->assertSame( 1, $sent, 'none when none was asked for' );
+		$run->beat();
+		$this->assertSame( 2, $sent );
+	}
+
 	public function test_text_posted_loses_url_secrets_and_server_paths(): void {
 		$clean = Failure::clean( 'Downloading update from <span class="code">https://user:pass@updates.scanfully.com/download/pro.zip?license_key=SECRET&site=x#frag</span>&#8230; ' . ABSPATH . 'wp-content/upgrade/pro.tmp' );
 
