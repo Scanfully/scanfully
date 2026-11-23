@@ -1094,10 +1094,31 @@ final class UpdatesTest extends TestCase {
 
 		$this->assertSame( [ true ], $this->maintenance_at_replace, 'on when WordPress moves the folder away' );
 		$this->assertSame( [ true, false ], $this->maintenance_calls );
-		$this->assertFalse( $on_when_switched_on, 'off as soon as the files are in place' );
+		$this->assertTrue( $on_when_switched_on, 'on until WordPress\'s switch-off is undone' );
 		$this->assertFalse( $this->in_maintenance() );
 		$this->assertTrue( $upgraders[0]->bulk, 'WordPress\'s upgrader leaves maintenance mode to the job' );
 		$this->assertContains( 'The site showed WordPress\'s maintenance page for less than a second while the files were replaced.', $run->log_lines() );
+	}
+
+	public function test_an_active_plugin_updated_from_wp_cron_ends_maintenance_mode_as_soon_as_the_files_are_in_place(): void {
+		$this->offer_plugin( '1.1.0' );
+		$this->active['hello-fixture/hello-fixture.php'] = true;
+		$after_files                                     = null;
+		$this->upgrade                                   = function () use ( &$after_files ): bool {
+			// From WP-Cron WordPress leaves the plugin on for the update.
+			$this->upgrader_moves_folder();
+			$this->write_plugin( 'hello-fixture', '1.1.0' );
+			$this->upgrader_files_in_place();
+			$after_files = $this->in_maintenance();
+			return true;
+		};
+
+		Updates::plugin( [ 'slug' => 'hello-fixture' ], static function (): void {}, $this->job_run() );
+
+		$this->assertSame( [ true ], $this->maintenance_at_replace );
+		$this->assertFalse( $after_files );
+		$this->assertSame( [], $this->activated );
+		$this->assertSame( [ true, false ], $this->maintenance_calls );
 	}
 
 	public function test_an_inactive_plugin_is_updated_without_the_maintenance_page(): void {

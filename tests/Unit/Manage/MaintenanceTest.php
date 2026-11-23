@@ -9,6 +9,7 @@
 namespace Scanfully\Tests\Unit\Manage;
 
 use Brain\Monkey\Functions;
+use Scanfully\Manage\Heartbeat;
 use Scanfully\Manage\JobRun;
 use Scanfully\Manage\Maintenance;
 use Yoast\WPTestUtils\BrainMonkey\TestCase;
@@ -16,6 +17,7 @@ use Yoast\WPTestUtils\BrainMonkey\TestCase;
 /**
  * @covers \Scanfully\Manage\Maintenance
  * @covers \Scanfully\Manage\JobRun
+ * @covers \Scanfully\Manage\Heartbeat
  */
 final class MaintenanceTest extends TestCase {
 
@@ -148,13 +150,59 @@ final class MaintenanceTest extends TestCase {
 		$this->assertSame( [ true, false ], $this->maintenance_calls, 'a site of the network may load it' );
 	}
 
-	public function test_whether_a_plugin_is_loaded_is_decided_before_wordpress_switches_it_off(): void {
+	public function test_a_plugin_wordpress_switched_off_keeps_the_maintenance_page_until_the_job_ends_it(): void {
 		$maintenance                  = Maintenance::plugin( self::PLUGIN, $this->job_run() );
 		$this->active[ self::PLUGIN ] = false;
+		$maintenance->watch( $this->upgrader() );
 
-		$this->replace( $maintenance );
+		$this->upgrader_moves_folder();
+		$this->upgrader_files_in_place();
+		$this->assertSame( [ true ], $this->maintenance_at_replace, 'decided before WordPress switched it off' );
+		$this->assertTrue( $this->in_maintenance(), 'the site runs without the plugin until the job switches it on again' );
+		$this->active[ self::PLUGIN ] = true;
+		$maintenance->end();
 
 		$this->assertSame( [ true, false ], $this->maintenance_calls );
+	}
+
+	public function test_an_inactive_plugin_on_a_network_ends_it_when_the_files_are_in_place(): void {
+		Functions\when( 'is_multisite' )->justReturn( true );
+		$maintenance = Maintenance::plugin( 'hello-dolly/hello.php', $this->job_run() );
+		$maintenance->watch( $this->upgrader() );
+
+		$this->upgrader_moves_folder();
+		$this->upgrader_files_in_place();
+
+		$this->assertFalse( $this->in_maintenance(), 'nothing was switched off' );
+		$maintenance->end();
+		$this->assertSame( [ true, false ], $this->maintenance_calls );
+	}
+
+	public function test_heartbeats_wait_while_the_maintenance_page_is_up(): void {
+		$sent = [];
+		$beat = new Heartbeat(
+			function () use ( &$sent ): bool {
+				$sent[] = $this->in_maintenance();
+				return true;
+			},
+			0
+		);
+		$beat->start();
+		$run         = $this->job_run();
+		$maintenance = Maintenance::plugin( self::PLUGIN, $run );
+		$run->set_heartbeat( $beat );
+		$maintenance->watch( $this->upgrader() );
+		$sent = [];
+
+		$this->upgrader_moves_folder();
+		$run->beat( true );
+		$run->beat();
+		$this->assertSame( [], $sent, 'held while the page is up' );
+		$this->upgrader_files_in_place();
+		$maintenance->end();
+		$run->beat();
+
+		$this->assertSame( [ false, false ], $sent, 'the one held goes once the site is up, then they go as before' );
 	}
 
 	public function test_the_theme_and_its_parent_are_replaced_behind_the_maintenance_page(): void {

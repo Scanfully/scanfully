@@ -123,6 +123,22 @@ final class JobRun {
 	private array $log = [];
 
 	/**
+	 * Whether heartbeats wait, while the site shows WordPress's maintenance
+	 * page: no API call adds to the seconds it is up.
+	 *
+	 * @var bool
+	 */
+	private bool $beats_held = false;
+
+	/**
+	 * The heartbeat asked for while they waited: null for none, else whether
+	 * one was asked for at once.
+	 *
+	 * @var bool|null
+	 */
+	private ?bool $beat_waiting = null;
+
+	/**
 	 * The download of a job that installs an upload, as the pull gave it.
 	 *
 	 * @var array{url: string, sha256: string, size?: int}|null
@@ -222,9 +238,34 @@ final class JobRun {
 	 * @return void
 	 */
 	public function beat( bool $now = false ): void {
-		if ( null !== $this->heartbeat ) {
-			$this->heartbeat->beat( $now );
+		if ( null === $this->heartbeat ) {
+			return;
 		}
+		if ( $this->beats_held ) {
+			$this->beat_waiting = $now || true === $this->beat_waiting;
+			return;
+		}
+		$this->heartbeat->beat( $now );
+	}
+
+	/**
+	 * Hold the heartbeats while the site shows WordPress's maintenance page
+	 * (Maintenance), and send the one asked for meanwhile once it is up
+	 * again. A few seconds without a heartbeat are far inside the time after
+	 * which Scanfully counts a job as stopped.
+	 *
+	 * @param bool $hold Whether to hold them.
+	 *
+	 * @return void
+	 */
+	public function hold_beats( bool $hold ): void {
+		$this->beats_held = $hold;
+		if ( $hold || null === $this->beat_waiting ) {
+			return;
+		}
+		$now                = $this->beat_waiting;
+		$this->beat_waiting = null;
+		$this->beat( $now );
 	}
 
 	/**

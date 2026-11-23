@@ -21,9 +21,13 @@ namespace Scanfully\Manage;
  * cheaply which sites use it. The job turns it on as late as it can, after
  * the download, the unpack and every check of the package, right before
  * WordPress moves the installed folder away, and off as soon as the new files
- * are in place, always before the site check after the change, which needs
- * the real home page. After a failed replace it stays on until the job is
- * done with the files: a rollback puts the version before back first.
+ * are in place and the site runs as before: outside of WP-Cron WordPress
+ * switches an active plugin off for the replace, and then it stays on until
+ * the job switched the plugin on again. It is always off before the site
+ * check after the change, which needs the real home page. After a failed
+ * replace it stays on until the job is done with the files: a rollback puts
+ * the version before back first. The job's heartbeats wait while it is on
+ * (JobRun::hold_beats()), so no API call adds to the seconds it is up.
  *
  * WordPress's upgraders turn maintenance mode on themselves in a few cases
  * (an active plugin updated from WP-Cron, the site's own theme): this class
@@ -61,6 +65,14 @@ final class Maintenance {
 	private bool $loaded;
 
 	/**
+	 * Answers whether the site runs as before the replace once the new files
+	 * are in place: false while a plugin WordPress switched off for it is off.
+	 *
+	 * @var callable
+	 */
+	private $ready;
+
+	/**
 	 * The upgrader that replaces the files.
 	 *
 	 * @var object|null
@@ -84,19 +96,23 @@ final class Maintenance {
 	/**
 	 * Constructor.
 	 *
-	 * @param JobRun $run    The run.
-	 * @param bool   $loaded Whether the site loads the software.
+	 * @param JobRun   $run    The run.
+	 * @param bool     $loaded Whether the site loads the software.
+	 * @param callable $ready  Answers whether the site runs as before once the new files are in place.
 	 */
-	private function __construct( JobRun $run, bool $loaded ) {
+	private function __construct( JobRun $run, bool $loaded, callable $ready ) {
 		$this->run    = $run;
 		$this->loaded = $loaded;
+		$this->ready  = $ready;
 	}
 
 	/**
 	 * The maintenance mode of a replace of a plugin: needed when it is
 	 * active, on the site or network-wide, and on a multisite network.
 	 * Decided before the upgrader runs: outside of WP-Cron WordPress switches
-	 * an active plugin off right before the replace.
+	 * an active plugin off right before the replace, and the job switches it
+	 * on again after it (Action::restore_plugin()); until then the site is
+	 * not as before.
 	 *
 	 * @param string $file The plugin file, relative to the plugins folder.
 	 * @param JobRun $run  The run.
@@ -104,7 +120,15 @@ final class Maintenance {
 	 * @return self
 	 */
 	public static function plugin( string $file, JobRun $run ): self {
-		return new self( $run, is_multisite() || is_plugin_active( $file ) );
+		$active = is_plugin_active( $file );
+
+		return new self(
+			$run,
+			$active || is_multisite(),
+			static function () use ( $file, $active ): bool {
+				return ! $active || is_plugin_active( $file );
+			}
+		);
 	}
 
 	/**
@@ -117,7 +141,7 @@ final class Maintenance {
 	 * @return self
 	 */
 	public static function theme( string $stylesheet, JobRun $run ): self {
-		return new self( $run, is_multisite() || get_stylesheet() === $stylesheet || get_template() === $stylesheet );
+		return new self( $run, is_multisite() || get_stylesheet() === $stylesheet || get_template() === $stylesheet, static fn(): bool => true );
 	}
 
 	/**
@@ -176,16 +200,18 @@ final class Maintenance {
 	}
 
 	/**
-	 * Hooked to upgrader_post_install, last: the new files are in place.
-	 * After an error the job turns maintenance mode off itself, once it is
-	 * done with the files.
+	 * Hooked to upgrader_post_install, last: the new files are in place, so
+	 * maintenance mode goes off when the site runs as before. While a plugin
+	 * WordPress switched off for the replace is off, and after an error, the
+	 * job turns it off itself (end()), once it switched the plugin on again
+	 * or is done with the files.
 	 *
 	 * @param mixed $response True, or an error.
 	 *
 	 * @return mixed
 	 */
 	public function installed( $response ) {
-		if ( ! is_wp_error( $response ) ) {
+		if ( ! is_wp_error( $response ) && call_user_func( $this->ready ) ) {
 			$this->off();
 		}
 
@@ -244,6 +270,7 @@ final class Maintenance {
 			// Someone else's maintenance file: left as it is.
 			return;
 		}
+		$this->run->hold_beats( true );
 		$this->upgrader->maintenance_mode( true );
 		$this->since = $this->now();
 		$this->while = $what;
@@ -264,6 +291,7 @@ final class Maintenance {
 		$seconds     = $this->now() - $this->since;
 		$this->since = null;
 		$this->run->log( sprintf( 'The site showed WordPress\'s maintenance page for %1$s while %2$s.', self::duration( $seconds ), $this->while ) );
+		$this->run->hold_beats( false );
 	}
 
 	/**

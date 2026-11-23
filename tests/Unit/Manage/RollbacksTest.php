@@ -1010,7 +1010,7 @@ final class RollbacksTest extends SiteTestCase {
 		$this->assertContains( 'The site showed WordPress\'s maintenance page for less than a second while the files were replaced.', $this->run->log_lines() );
 	}
 
-	public function test_maintenance_mode_ends_when_the_files_are_in_place_before_the_plugin_is_switched_on(): void {
+	public function test_a_plugin_wordpress_switched_off_for_the_replace_is_on_again_before_maintenance_mode_ends(): void {
 		$in_maintenance = null;
 		Functions\when( 'activate_plugin' )->alias(
 			function ( string $file ) use ( &$in_maintenance ) {
@@ -1022,7 +1022,25 @@ final class RollbacksTest extends SiteTestCase {
 
 		Rollbacks::plugin( $this->params(), static function (): void {}, $this->run );
 
-		$this->assertFalse( $in_maintenance, 'off as soon as WordPress put the files in place' );
+		$this->assertTrue( $in_maintenance, 'no visitor gets the site without the plugin' );
+		$this->assertMaintenance( [ true, false ], 'and off before the site check' );
+	}
+
+	public function test_a_plugin_that_stays_on_ends_maintenance_mode_as_soon_as_the_files_are_in_place(): void {
+		$after_files    = null;
+		$this->rollback = function ( string $kind, string $item, string $package, FakeInstaller $upgrader, array $args ) use ( &$after_files ): bool {
+			// From WP-Cron WordPress leaves the plugin on for the replace.
+			$this->to_backup( $kind, $item );
+			$this->write_plugin( dirname( $item ), (string) $args['version'] );
+			$this->upgrader_files_in_place();
+			$after_files = $this->in_maintenance();
+			return true;
+		};
+
+		Rollbacks::plugin( $this->params(), static function (): void {}, $this->run );
+
+		$this->assertFalse( $after_files );
+		$this->assertSame( [], $this->activations, 'it was on all along' );
 		$this->assertMaintenance( [ true, false ] );
 	}
 
