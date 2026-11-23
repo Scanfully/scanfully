@@ -173,6 +173,34 @@ final class OwnUpdateTest extends TestCase {
 		$this->assertDirectoryExists( $this->tmp . '/checkout', 'the linked folder is left alone' );
 	}
 
+	public function test_a_request_of_the_site_check_starts_no_wp_cron(): void {
+		add_action( 'init', 'wp_cron' );
+		$_REQUEST['wp_scrape_key']   = 'k';
+		$_REQUEST['wp_scrape_nonce'] = 'n';
+
+		try {
+			OwnUpdate::no_cron_in_check();
+		} finally {
+			unset( $_REQUEST['wp_scrape_key'], $_REQUEST['wp_scrape_nonce'] );
+		}
+
+		$this->assertFalse( has_action( 'init', 'wp_cron' ), 'WordPress schedules no WP-Cron spawn in this request' );
+	}
+
+	public function test_any_other_request_starts_wp_cron_as_usual(): void {
+		add_action( 'init', 'wp_cron' );
+		OwnUpdate::no_cron_in_check();
+		$this->assertSame( 10, has_action( 'init', 'wp_cron' ), 'no scrape parameters' );
+
+		$_REQUEST['wp_scrape_key'] = 'k';
+		try {
+			OwnUpdate::no_cron_in_check();
+		} finally {
+			unset( $_REQUEST['wp_scrape_key'] );
+		}
+		$this->assertSame( 10, has_action( 'init', 'wp_cron' ), 'the key without the nonce is not WordPress\'s check' );
+	}
+
 	public function test_a_real_folder_is_updated(): void {
 		$plugins = WP_PLUGIN_DIR;
 		if ( ! is_dir( $plugins ) ) {

@@ -36,7 +36,8 @@ namespace Scanfully\Manage;
  * and so it does when every page load ends in a server error where the site
  * loaded before (an error before WordPress's check starts has no name). A
  * check without an answer is tried once more; a site that still could not
- * be checked keeps the new version: nothing is known then.
+ * be checked keeps the new version: nothing is known then. A request of the
+ * check never starts WP-Cron (no_cron_in_check()).
  *
  * What PHP stopping halfway leaves behind is for the update guard (see
  * UpdateGuard): nothing after that point runs here.
@@ -143,6 +144,26 @@ final class OwnUpdate {
 			'state'  => 'unknown',
 			'reason' => 'WordPress did not run its check',
 		];
+	}
+
+	/**
+	 * Keep a request of a site check (scrape(): the scrape key and nonce in
+	 * the query) from starting WP-Cron. A check runs right before a job
+	 * replaces files; a WP-Cron run it started would load the plugins first
+	 * and could then load a class from a folder that is half replaced.
+	 * Skipping WP-Cron for one request is harmless (the next visit starts
+	 * it), so seeing the parameters is enough. Runs from the plugin's setup
+	 * on plugins_loaded, before init, where WordPress hooks wp_cron(), which
+	 * schedules the spawn (_wp_cron()) for later in the request.
+	 *
+	 * @return void
+	 */
+	public static function no_cron_in_check(): void {
+		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Only whether the parameters are there: no data is read or changed.
+		if ( ! isset( $_REQUEST['wp_scrape_key'], $_REQUEST['wp_scrape_nonce'] ) ) {
+			return;
+		}
+		remove_action( 'init', 'wp_cron' );
 	}
 
 	/**

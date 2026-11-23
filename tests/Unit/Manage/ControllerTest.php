@@ -2568,4 +2568,18 @@ final class ControllerTest extends TestCase {
 			'translations' => [ 'available' => 1 ],
 		];
 	}
+
+	public function test_the_setup_keeps_a_request_of_a_jobs_site_check_from_starting_wp_cron(): void {
+		add_action( 'init', 'wp_cron' );
+		$_REQUEST['wp_scrape_key']   = 'k';
+		$_REQUEST['wp_scrape_nonce'] = 'n';
+
+		try {
+			Controller::setup();
+		} finally {
+			unset( $_REQUEST['wp_scrape_key'], $_REQUEST['wp_scrape_nonce'] );
+		}
+
+		$this->assertFalse( has_action( 'init', 'wp_cron' ) );
+	}
 }
