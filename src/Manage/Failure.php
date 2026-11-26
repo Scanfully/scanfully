@@ -22,6 +22,11 @@ final class Failure {
 	private const MAX_LINE_LENGTH = 300;
 
 	/**
+	 * Log lines kept of a list: the last ones.
+	 */
+	public const LOG_LINES = 60;
+
+	/**
 	 * WP_Error codes, or their beginnings, that mean WordPress could not
 	 * write the files.
 	 */
@@ -176,7 +181,7 @@ final class Failure {
 	 *
 	 * @return string[]
 	 */
-	public static function log( array $lines, int $max = 60 ): array {
+	public static function log( array $lines, int $max = self::LOG_LINES ): array {
 		$out = [];
 		foreach ( $lines as $line ) {
 			if ( ! is_string( $line ) ) {

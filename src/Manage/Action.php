@@ -413,11 +413,14 @@ abstract class Action {
 	/**
 	 * The result fields: versions, duration, inventory, activity event ids
 	 * and log. The inventory is read last, after the action's changes; when
-	 * it cannot be read the result says so instead of failing.
+	 * it cannot be read the run's log says so instead of failing. When the
+	 * upgrader ran, the runner makes the result's log from the run's lines
+	 * in the order they came (JobRun::ordered_log()), the upgrader's
+	 * messages included.
 	 *
 	 * @param string   $previous The version before.
 	 * @param string   $after    The version now.
-	 * @param string[] $log      The upgrader's messages.
+	 * @param string[] $log      The upgrader's messages, or the action's own lines when no upgrader ran.
 	 * @param JobRun   $run      The run.
 	 * @param float    $started  When the action started.
 	 * @param array    $extra    More fields.
@@ -429,7 +432,7 @@ abstract class Action {
 			$inventory = Inventory::collect();
 		} catch ( \Throwable $e ) {
 			$inventory = null;
-			$log[]     = 'The inventory could not be read after the job: ' . $e->getMessage();
+			$run->log( 'The inventory could not be read after the job: ' . $e->getMessage() );
 		}
 
 		return array_merge(

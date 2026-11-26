@@ -13,6 +13,9 @@ namespace Scanfully\Manage;
  * upgrader's messages for the result's log and asks for no filesystem
  * credentials (it uses the ones wp-config.php defines, or fails), plus a
  * heartbeat at every step, sent at once before and after the long ones.
+ * Each message it keeps goes on to the run as well, so the result's log
+ * has the upgrader's messages and the job's own lines in the order they
+ * came (JobRun::ordered_log()).
  *
  * Only loaded after WordPress's upgrader classes (Updates::load()).
  */
@@ -64,7 +67,9 @@ class UpgraderSkin extends \Automatic_Upgrader_Skin {
 	 */
 	public function feedback( $feedback, ...$args ) {
 		$this->run->beat( is_string( $feedback ) && in_array( $feedback, self::STEPS, true ) );
+		$kept = count( $this->messages() );
 		parent::feedback( $feedback, ...$args );
+		$this->hand_on( $kept );
 	}
 
 	/**
@@ -78,9 +83,27 @@ class UpgraderSkin extends \Automatic_Upgrader_Skin {
 	 */
 	public function step_feedback( $message ) {
 		$this->run->beat( true );
+		$kept = count( $this->messages() );
 		parent::feedback( $message );
+		$this->hand_on( $kept );
 
 		return $message;
+	}
+
+	/**
+	 * Hand the messages kept since there were a number of them on to the
+	 * run. Counted, not taken from the call: WordPress's skin turns a key
+	 * into the upgrader's string, fills in the replacements and keeps no
+	 * empty message.
+	 *
+	 * @param int $kept The number of messages before.
+	 *
+	 * @return void
+	 */
+	private function hand_on( int $kept ): void {
+		foreach ( array_slice( $this->messages(), $kept ) as $message ) {
+			$this->run->upgrader_line( (string) $message );
+		}
 	}
 
 	/**
