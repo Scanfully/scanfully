@@ -13,6 +13,7 @@ use Scanfully\Manage\Backups;
 use Scanfully\Manage\Inventory;
 use Scanfully\Manage\JobFailed;
 use Scanfully\Manage\JobRun;
+use Scanfully\Manage\Maintenance;
 use Scanfully\Manage\OwnUpdate;
 use Scanfully\Manage\UpdateGuard;
 use Scanfully\Manage\Updates;
@@ -249,6 +250,8 @@ final class UpdatesTest extends TestCase {
 		);
 		// The disk of the fixtures may be fuller than a site's.
 		Backups::$free_space = static fn(): float => 100.0 * 1024 * 1024 * 1024;
+		// No WP-Cron run in progress while a replace has the maintenance page up.
+		Maintenance::$cron_lock = static fn(): string => '';
 		Functions\when( 'wp_mkdir_p' )->alias( static fn( string $dir ): bool => is_dir( $dir ) || mkdir( $dir, 0777, true ) );
 		Functions\when( 'wp_is_writable' )->alias( 'is_writable' );
 		Functions\when( 'wp_delete_file' )->alias(
@@ -269,6 +272,7 @@ final class UpdatesTest extends TestCase {
 		OwnUpdate::$restorer   = null;
 		UpdateGuard::$dir      = null;
 		UpdateGuard::$on_shutdown = null;
+		Maintenance::$cron_lock   = null;
 		Backups::remove_all();
 		Backups::$free_space = null;
 		Backups::$extensions = null;
