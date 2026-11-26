@@ -1227,6 +1227,21 @@ final class UpdatesTest extends TestCase {
 		$this->assertFalse( $this->in_maintenance() );
 	}
 
+	public function test_a_failed_update_without_an_error_says_why_and_not_that_maintenance_mode_ended(): void {
+		$this->offer_plugin( '1.1.0' );
+		$this->active['hello-fixture/hello-fixture.php'] = true;
+		$this->upgrade = function ( string $kind, UpgraderSkin $skin, $file ): bool {
+			$this->upgrader_moves_folder();
+			$skin->feedback( 'The destination folder could not be cleared.' );
+			return false;
+		};
+
+		$e = $this->failure( fn() => Updates::plugin( [ 'slug' => 'hello-fixture' ], static function (): void {}, $this->job_run() ) );
+
+		$this->assertSame( [ true, false ], $this->maintenance_calls, 'maintenance mode ended before the job read why' );
+		$this->assertSame( 'The update did not complete: The destination folder could not be cleared.', $e->getMessage() );
+	}
+
 	public function test_a_php_error_in_the_middle_of_an_update_ends_maintenance_mode(): void {
 		$this->offer_plugin( '1.1.0' );
 		$this->active['hello-fixture/hello-fixture.php'] = true;

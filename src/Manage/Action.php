@@ -274,8 +274,7 @@ abstract class Action {
 		if ( null !== $filesystem ) {
 			return $filesystem;
 		}
-		$messages = $skin->messages();
-		$last     = [] === $messages ? '' : (string) end( $messages );
+		$last = $skin->last_message();
 
 		return [
 			'class'   => 'other',

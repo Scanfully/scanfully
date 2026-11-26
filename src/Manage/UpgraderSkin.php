@@ -116,6 +116,33 @@ class UpgraderSkin extends \Automatic_Upgrader_Skin {
 	}
 
 	/**
+	 * The upgrader's last message that says what happened, for a failure
+	 * without an error: its maintenance mode lines ("Enabling Maintenance
+	 * mode", "Disabling Maintenance mode") are left out, as the job switches
+	 * maintenance mode off before it reads why the upgrader stopped
+	 * (Maintenance::end()). Empty when there is none.
+	 *
+	 * @return string
+	 */
+	public function last_message(): string {
+		$skip    = [];
+		$strings = $this->upgrader instanceof \WP_Upgrader ? $this->upgrader->strings : [];
+		foreach ( [ 'maintenance_start', 'maintenance_end' ] as $key ) {
+			if ( isset( $strings[ $key ] ) && is_string( $strings[ $key ] ) ) {
+				$skip[] = trim( $strings[ $key ] );
+			}
+		}
+		foreach ( array_reverse( $this->messages() ) as $message ) {
+			$message = trim( (string) $message );
+			if ( '' !== $message && ! in_array( $message, $skip, true ) ) {
+				return $message;
+			}
+		}
+
+		return '';
+	}
+
+	/**
 	 * The error the upgrader reported through the skin, if any.
 	 *
 	 * @return \WP_Error|null
