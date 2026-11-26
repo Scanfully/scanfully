@@ -347,8 +347,11 @@ class Runner {
 	}
 
 	/**
-	 * A result with the run's own log lines added to its log, when it has
-	 * either.
+	 * A result with the run's own log lines in its log. When WordPress's
+	 * upgrader ran, the log is the run's lines and the upgrader's messages
+	 * in the order they came (JobRun::ordered_log()), in place of the
+	 * upgrader's messages the action put there; else the run's lines follow
+	 * the action's, when it has either.
 	 *
 	 * @param array  $result The result.
 	 * @param JobRun $run    The run.
@@ -356,6 +359,11 @@ class Runner {
 	 * @return array
 	 */
 	private static function with_run_log( array $result, JobRun $run ): array {
+		if ( $run->saw_upgrader() ) {
+			$result['log'] = $run->ordered_log();
+
+			return $result;
+		}
 		$extra = Failure::log( $run->log_lines() );
 		if ( [] === $extra ) {
 			return $result;

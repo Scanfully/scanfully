@@ -13,7 +13,9 @@ use Scanfully\Manage\Backups;
 use Scanfully\Manage\Inventory;
 use Scanfully\Manage\JobFailed;
 use Scanfully\Manage\JobRun;
+use Scanfully\Manage\Maintenance;
 use Scanfully\Manage\OwnUpdate;
+use Scanfully\Manage\Runner;
 use Scanfully\Manage\UpdateGuard;
 use Scanfully\Manage\Updates;
 use Scanfully\Manage\UpgraderSkin;
@@ -249,6 +251,8 @@ final class UpdatesTest extends TestCase {
 		);
 		// The disk of the fixtures may be fuller than a site's.
 		Backups::$free_space = static fn(): float => 100.0 * 1024 * 1024 * 1024;
+		// No WP-Cron run in progress while a replace has the maintenance page up.
+		Maintenance::$cron_lock = static fn(): string => '';
 		Functions\when( 'wp_mkdir_p' )->alias( static fn( string $dir ): bool => is_dir( $dir ) || mkdir( $dir, 0777, true ) );
 		Functions\when( 'wp_is_writable' )->alias( 'is_writable' );
 		Functions\when( 'wp_delete_file' )->alias(
@@ -269,6 +273,7 @@ final class UpdatesTest extends TestCase {
 		OwnUpdate::$restorer   = null;
 		UpdateGuard::$dir      = null;
 		UpdateGuard::$on_shutdown = null;
+		Maintenance::$cron_lock   = null;
 		Backups::remove_all();
 		Backups::$free_space = null;
 		Backups::$extensions = null;
@@ -1100,6 +1105,55 @@ final class UpdatesTest extends TestCase {
 		$this->assertContains( 'The site showed WordPress\'s maintenance page for less than a second while the files were replaced.', $run->log_lines() );
 	}
 
+	public function test_the_log_of_an_update_is_in_the_order_things_happened(): void {
+		$this->offer_plugin( '1.1.0' );
+		$this->active['hello-fixture/hello-fixture.php'] = true;
+
+		$this->upgrade = function ( string $kind, UpgraderSkin $skin, $file ): bool {
+			$skin->feedback( 'downloading_package', 'https://downloads.wordpress.org/plugin/hello-fixture.zip' );
+			$skin->feedback( 'unpack_package' );
+			// WordPress switches the plugin off outside of WP-Cron.
+			$this->active[ $file ] = false;
+			$this->upgrader_moves_folder();
+			$this->write_plugin( 'hello-fixture', '1.1.0' );
+			$this->upgrader_files_in_place();
+			$skin->feedback( 'process_success' );
+			// WordPress's skin keeps no empty message.
+			$skin->feedback( ' ' );
+			return true;
+		};
+
+		$run    = $this->job_run();
+		$result = Runner::run(
+			[
+				'id'     => self::JOB,
+				'action' => 'update_plugin',
+				'params' => [ 'slug' => 'hello-fixture' ],
+			],
+			static fn(): bool => true,
+			null,
+			null,
+			$run
+		);
+
+		$this->assertSame( 'succeeded', $result['state'] );
+		$log = $result['result']->log;
+		$this->assertStringStartsWith( 'Scanfully kept ', (string) array_shift( $log ), 'the backup of the version before comes first' );
+		$this->assertSame(
+			[
+				'Downloading update from https://downloads.wordpress.org/…/hello-fixture.zip…',
+				'Unpacking the update…',
+				'Enabling Maintenance mode…',
+				'Plugin updated successfully.',
+				'Scanfully switched the plugin on again after the update, as it was active before.',
+				'Disabling Maintenance mode…',
+				'The site showed WordPress\'s maintenance page for less than a second while the files were replaced.',
+			],
+			$log,
+			'WordPress turns maintenance mode off after the job switched the plugin on again behind the page'
+		);
+	}
+
 	public function test_an_active_plugin_updated_from_wp_cron_ends_maintenance_mode_as_soon_as_the_files_are_in_place(): void {
 		$this->offer_plugin( '1.1.0' );
 		$this->active['hello-fixture/hello-fixture.php'] = true;
@@ -1171,6 +1225,21 @@ final class UpdatesTest extends TestCase {
 		$this->assertSame( 'filesystem', $e->error_class() );
 		$this->assertSame( [ true, false ], $this->maintenance_calls );
 		$this->assertFalse( $this->in_maintenance() );
+	}
+
+	public function test_a_failed_update_without_an_error_says_why_and_not_that_maintenance_mode_ended(): void {
+		$this->offer_plugin( '1.1.0' );
+		$this->active['hello-fixture/hello-fixture.php'] = true;
+		$this->upgrade = function ( string $kind, UpgraderSkin $skin, $file ): bool {
+			$this->upgrader_moves_folder();
+			$skin->feedback( 'The destination folder could not be cleared.' );
+			return false;
+		};
+
+		$e = $this->failure( fn() => Updates::plugin( [ 'slug' => 'hello-fixture' ], static function (): void {}, $this->job_run() ) );
+
+		$this->assertSame( [ true, false ], $this->maintenance_calls, 'maintenance mode ended before the job read why' );
+		$this->assertSame( 'The update did not complete: The destination folder could not be cleared.', $e->getMessage() );
 	}
 
 	public function test_a_php_error_in_the_middle_of_an_update_ends_maintenance_mode(): void {
@@ -1523,6 +1592,8 @@ final class FakeUpgrader {
 		$upgrader->strings = [
 			'downloading_package' => 'Downloading update from %s&#8230;',
 			'unpack_package'      => 'Unpacking the update&#8230;',
+			'maintenance_start'   => 'Enabling Maintenance mode&#8230;',
+			'maintenance_end'     => 'Disabling Maintenance mode&#8230;',
 			'process_success'     => 'Plugin updated successfully.',
 		];
 		$skin->upgrader    = $upgrader;
@@ -1545,13 +1616,17 @@ final class FakeUpgrader {
 	}
 
 	/**
-	 * WordPress's maintenance switch.
+	 * WordPress's maintenance switch, which tells the skin outside of
+	 * WP-Cron, as WordPress's does.
 	 *
 	 * @param bool $enable Whether to turn it on.
 	 *
 	 * @return void
 	 */
 	public function maintenance_mode( bool $enable ): void {
+		if ( $enable || $this->test->in_maintenance() ) {
+			$this->skin->feedback( $enable ? 'maintenance_start' : 'maintenance_end' );
+		}
 		$this->test->maintenance_mode( $enable );
 	}
 

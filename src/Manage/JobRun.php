@@ -19,6 +19,12 @@ namespace Scanfully\Manage;
  * lock. When PHP stops in the middle of the job (a fatal error, a plugin
  * calling exit, the time limit), a shutdown handler does the same and leaves
  * the job's ledger row with a failed result that the next pull reports.
+ *
+ * The run also keeps the lines of the result's log in the order they came:
+ * its own (log()) and the messages of WordPress's upgrader, which the
+ * upgrader skin hands on (upgrader_line()). WordPress's "Disabling
+ * Maintenance mode" then follows the job's own line about switching the
+ * plugin on again, as it did on the site.
  */
 final class JobRun {
 
@@ -121,6 +127,21 @@ final class JobRun {
 	 * @var string[]
 	 */
 	private array $log = [];
+
+	/**
+	 * The run's own lines and the upgrader's messages, in the order they
+	 * came: each line with whether it is the upgrader's.
+	 *
+	 * @var array<int, array{line: string, upgrader: bool}>
+	 */
+	private array $stream = [];
+
+	/**
+	 * Whether the upgrader handed on a message.
+	 *
+	 * @var bool
+	 */
+	private bool $saw_upgrader = false;
 
 	/**
 	 * Whether heartbeats wait, while the site shows WordPress's maintenance
@@ -287,7 +308,27 @@ final class JobRun {
 	 * @return void
 	 */
 	public function log( string $line ): void {
-		$this->log[] = $line;
+		$this->log[]    = $line;
+		$this->stream[] = [
+			'line'     => $line,
+			'upgrader' => false,
+		];
+	}
+
+	/**
+	 * Add a message of WordPress's upgrader, as the skin kept it, to the
+	 * result's log in the order the lines came.
+	 *
+	 * @param string $message The message.
+	 *
+	 * @return void
+	 */
+	public function upgrader_line( string $message ): void {
+		$this->saw_upgrader = true;
+		$this->stream[]     = [
+			'line'     => $message,
+			'upgrader' => true,
+		];
 	}
 
 	/**
@@ -297,6 +338,38 @@ final class JobRun {
 	 */
 	public function log_lines(): array {
 		return $this->log;
+	}
+
+	/**
+	 * Whether the upgrader handed on a message: then the result's log is
+	 * the run's lines in the order they came (ordered_log()).
+	 *
+	 * @return bool
+	 */
+	public function saw_upgrader(): bool {
+		return $this->saw_upgrader;
+	}
+
+	/**
+	 * The result's log: the run's own lines and the upgrader's messages in
+	 * the order they came, cleaned as Failure::log() cleans them, keeping
+	 * the last Failure::LOG_LINES of each, as many as a log of the two side
+	 * by side kept.
+	 *
+	 * @return string[]
+	 */
+	public function ordered_log(): array {
+		$kept = [ [], [] ];
+		foreach ( $this->stream as $at => $entry ) {
+			$clean = Failure::log( [ $entry['line'] ] );
+			if ( [] !== $clean ) {
+				$kept[ (int) $entry['upgrader'] ][ $at ] = $clean[0];
+			}
+		}
+		$lines = array_slice( $kept[0], -Failure::LOG_LINES, null, true ) + array_slice( $kept[1], -Failure::LOG_LINES, null, true );
+		ksort( $lines );
+
+		return array_values( $lines );
 	}
 
 	/**

@@ -12,12 +12,14 @@ use Brain\Monkey\Functions;
 use Scanfully\Manage\Failure;
 use Scanfully\Manage\JobRun;
 use Scanfully\Manage\RunLock;
+use Scanfully\Manage\UpgraderSkin;
 use Yoast\WPTestUtils\BrainMonkey\TestCase;
 
 /**
  * @covers \Scanfully\Manage\JobRun
  * @covers \Scanfully\Manage\Failure
  * @covers \Scanfully\Manage\RunLock
+ * @covers \Scanfully\Manage\UpgraderSkin
  */
 final class JobRunTest extends TestCase {
 
@@ -272,5 +274,59 @@ final class JobRunTest extends TestCase {
 		$this->assertCount( 2, $log );
 		$this->assertSame( 300, mb_strlen( $log[1] ) );
 		$this->assertCount( 3, Failure::log( array_fill( 0, 10, 'line' ), 3 ) );
+	}
+
+	public function test_the_log_has_the_run_s_lines_and_the_upgrader_s_messages_in_the_order_they_came(): void {
+		$run               = $this->run_for();
+		$skin              = new UpgraderSkin( $run );
+		$upgrader          = new \WP_Upgrader();
+		$upgrader->strings = [
+			'unpack_package'  => 'Unpacking the update&#8230;',
+			'maintenance_end' => 'Disabling Maintenance mode&#8230;',
+		];
+		$skin->upgrader    = $upgrader;
+
+		$this->assertFalse( $run->saw_upgrader() );
+		$run->log( 'Scanfully kept no backup of version 1.0.0 of the plugin.' );
+		$skin->feedback( 'unpack_package' );
+		$skin->feedback( '' );
+		$skin->feedback( [ 'no', 'message' ] );
+		$skin->feedback( new \WP_Error( 'copy_failed', 'Could not copy file.' ) );
+		$run->log( 'Scanfully switched the plugin on again after the update, as it was active before.' );
+		$skin->feedback( 'maintenance_end' );
+		$skin->step_feedback( 'Upgrading database&#8230;' );
+		$run->log( 'The site showed WordPress\'s maintenance page for less than a second while the files were replaced.' );
+
+		$this->assertTrue( $run->saw_upgrader() );
+		$this->assertSame(
+			[
+				'Scanfully kept no backup of version 1.0.0 of the plugin.',
+				'Unpacking the update…',
+				'Could not copy file.',
+				'Scanfully switched the plugin on again after the update, as it was active before.',
+				'Disabling Maintenance mode…',
+				'Upgrading database…',
+				'The site showed WordPress\'s maintenance page for less than a second while the files were replaced.',
+			],
+			$run->ordered_log(),
+			'only the messages the skin kept, as it kept them'
+		);
+		$this->assertCount( 4, $skin->messages() );
+		$this->assertCount( 3, $run->log_lines(), 'the run\'s own lines, as before' );
+	}
+
+	public function test_the_ordered_log_keeps_as_many_lines_of_each_kind_as_before(): void {
+		$run = $this->run_for();
+		for ( $i = 1; $i <= 70; $i++ ) {
+			$run->upgrader_line( 'Upgrader line ' . $i );
+			$run->log( 'Run line ' . $i );
+		}
+		$run->upgrader_line( '   ' );
+
+		$log = $run->ordered_log();
+
+		$this->assertCount( 2 * Failure::LOG_LINES, $log, 'the last lines of each, as when they were side by side' );
+		$this->assertSame( [ 'Upgrader line 11', 'Run line 11', 'Upgrader line 12' ], array_slice( $log, 0, 3 ) );
+		$this->assertSame( 'Run line 70', end( $log ) );
 	}
 }

@@ -486,4 +486,50 @@ final class RunnerTest extends TestCase {
 
 		$this->assertSame( 5, $sent, 'the start and one per 5 seconds over 20 seconds' );
 	}
+
+	public function test_a_result_without_the_upgrader_keeps_its_log_with_the_run_s_lines_after_it(): void {
+		$registry = [
+			'toggle' => [
+				'run'     => static function ( array $params, callable $beat, JobRun $run ): array {
+					$run->log( 'Scanfully noted something first.' );
+					return [ 'log' => [ 'WordPress switched the plugin on.' ] ];
+				},
+				'long'    => false,
+				'network' => true,
+			],
+		];
+
+		$result = Runner::run( [ 'action' => 'toggle' ], static fn(): bool => true, fn(): int => $this->now, $registry );
+
+		$this->assertSame( [ 'WordPress switched the plugin on.', 'Scanfully noted something first.' ], $result['result']->log, 'as before' );
+	}
+
+	public function test_a_failed_result_of_the_upgrader_has_its_log_in_the_order_the_lines_came(): void {
+		$registry = [
+			'update' => [
+				'run'     => static function ( array $params, callable $beat, JobRun $run ): array {
+					$run->log( 'Scanfully kept no backup of version 1.0.0 of the plugin.' );
+					$run->upgrader_line( 'Unpacking the update…' );
+					$run->log( 'Scanfully switched the plugin on again after the update, as it was active before.' );
+					$run->upgrader_line( 'Disabling Maintenance mode…' );
+					throw new JobFailed( 'package', 'The files say another version.', [ 'log' => [ 'Unpacking the update…', 'Disabling Maintenance mode…' ] ] );
+				},
+				'long'    => true,
+				'network' => true,
+			],
+		];
+
+		$result = Runner::run( [ 'action' => 'update' ], static fn(): bool => true, fn(): int => $this->now, $registry );
+
+		$this->assertSame( 'failed', $result['state'] );
+		$this->assertSame(
+			[
+				'Scanfully kept no backup of version 1.0.0 of the plugin.',
+				'Unpacking the update…',
+				'Scanfully switched the plugin on again after the update, as it was active before.',
+				'Disabling Maintenance mode…',
+			],
+			$result['result']->log
+		);
+	}
 }

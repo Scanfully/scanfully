@@ -15,6 +15,7 @@ use Scanfully\Manage\Backups;
 use Scanfully\Manage\Inventory;
 use Scanfully\Manage\JobFailed;
 use Scanfully\Manage\JobRun;
+use Scanfully\Manage\Maintenance;
 use Scanfully\Manage\UpgraderSkin;
 use Yoast\WPTestUtils\BrainMonkey\TestCase;
 
@@ -302,11 +303,14 @@ abstract class SiteTestCase extends TestCase {
 		Functions\when( 'wp_is_writable' )->alias( 'is_writable' );
 		// The disk of the fixtures may be fuller than a site's.
 		Backups::$free_space = static fn(): float => 100.0 * 1024 * 1024 * 1024;
+		// No WP-Cron run in progress while a replace has the maintenance page up.
+		Maintenance::$cron_lock = static fn(): string => '';
 	}
 
 	protected function tearDown(): void {
-		Action::$upgraders    = null;
-		Inventory::$source    = null;
+		Action::$upgraders      = null;
+		Inventory::$source      = null;
+		Maintenance::$cron_lock = null;
 		Backups::$free_space  = null;
 		Backups::$extensions  = null;
 		Backups::$chunk       = null;

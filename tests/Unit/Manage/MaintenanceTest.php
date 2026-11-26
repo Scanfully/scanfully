@@ -55,14 +55,35 @@ final class MaintenanceTest extends TestCase {
 	 */
 	private float $now = 1000.0;
 
+	/**
+	 * The seconds the job slept, wait after wait.
+	 *
+	 * @var float[]
+	 */
+	private array $slept = [];
+
+	/**
+	 * What wp_doing_cron() answers: whether the job runs inside WP-Cron.
+	 *
+	 * @var bool
+	 */
+	private bool $doing_cron = false;
+
 	protected function set_up(): void {
 		parent::set_up();
 		$this->tmp = sys_get_temp_dir() . '/scanfully-maintenance-' . uniqid( '', true );
 		mkdir( $this->tmp );
 		$this->keep_upgrader_hooks();
-		Maintenance::$clock = fn(): float => $this->now;
+		Maintenance::$clock   = fn(): float => $this->now;
+		Maintenance::$sleeper = function ( float $seconds ): void {
+			$this->slept[] = $seconds;
+			$this->now    += $seconds;
+		};
+		// No WP-Cron run in progress, unless a test says otherwise.
+		Maintenance::$cron_lock = static fn(): string => '';
 
 		Functions\when( 'is_multisite' )->justReturn( false );
+		Functions\when( 'wp_doing_cron' )->alias( fn(): bool => $this->doing_cron );
 		Functions\when( 'is_plugin_active' )->alias( fn( string $file ): bool => $this->active[ $file ] ?? false );
 		Functions\when( 'get_stylesheet' )->alias( fn(): string => $this->site_theme[0] );
 		Functions\when( 'get_template' )->alias( fn(): string => $this->site_theme[1] );
@@ -70,7 +91,10 @@ final class MaintenanceTest extends TestCase {
 	}
 
 	protected function tear_down(): void {
-		Maintenance::$clock = null;
+		Maintenance::$clock     = null;
+		Maintenance::$sleeper   = null;
+		Maintenance::$cron_lock = null;
+		unset( $GLOBALS['doing_wp_cron'], $GLOBALS['wpdb'] );
 		if ( is_file( $this->maintenance_file() ) ) {
 			unlink( $this->maintenance_file() );
 		}
@@ -330,6 +354,209 @@ final class MaintenanceTest extends TestCase {
 			[ 'less than a second', 'less than a second', '1 second', '1 second', '2 seconds', '13 seconds' ],
 			array_map( static fn( string $line ): string => (string) preg_replace( '/^.* for (.*) while .*$/', '$1', $line ), $run->log_lines() )
 		);
+	}
+
+	/**
+	 * WordPress's cron lock as spawn_cron() and wp-cron.php write it: the
+	 * time the run was spawned, in seconds with microseconds.
+	 *
+	 * @param float $at When the run was spawned.
+	 *
+	 * @return string
+	 */
+	private static function cron_lock( float $at ): string {
+		return sprintf( '%.22F', $at );
+	}
+
+	/**
+	 * Answer the cron lock read after read: the given ones in turn, then
+	 * none; and note whether the maintenance page was up at each read.
+	 *
+	 * @param string[] $locks The locks.
+	 * @param bool[]   $up    Whether the page was up, read after read.
+	 *
+	 * @return void
+	 */
+	private function cron_locks( array $locks, array &$up ): void {
+		Maintenance::$cron_lock = function () use ( &$locks, &$up ): string {
+			$up[] = $this->in_maintenance();
+			return (string) array_shift( $locks );
+		};
+	}
+
+	public function test_without_a_wp_cron_run_in_progress_the_files_are_replaced_at_once(): void {
+		$up = [];
+		$this->cron_locks( [ '', '0' ], $up );
+		$run = $this->job_run();
+
+		$this->replace( Maintenance::plugin( self::PLUGIN, $run ) );
+
+		$this->assertSame( [ true ], $up, 'read once, with the maintenance page up' );
+		$this->assertSame( [], $this->slept );
+		$this->assertSame( [ 'The site showed WordPress\'s maintenance page for less than a second while the files were replaced.' ], $run->log_lines(), 'no word about WP-Cron' );
+	}
+
+	public function test_a_wp_cron_run_in_progress_is_waited_for_until_it_ends(): void {
+		$up   = [];
+		$lock = self::cron_lock( $this->now - 2 );
+		$this->cron_locks( array_fill( 0, 8, $lock ), $up );
+		$run         = $this->job_run();
+		$maintenance = Maintenance::plugin( self::PLUGIN, $run );
+		$maintenance->watch( $this->upgrader() );
+
+		$this->upgrader_moves_folder();
+		$this->assertSame( 1001.6, round( $this->now, 6 ), 'WordPress moves the folder once the run ended' );
+		$this->upgrader_files_in_place();
+		$maintenance->end();
+
+		$this->assertSame( array_fill( 0, 9, true ), $up, 'the lock is read while the page is up, until it is gone' );
+		$this->assertSame( array_fill( 0, 8, 0.2 ), $this->slept );
+		$this->assertSame( [ true ], $this->maintenance_at_replace );
+		$this->assertSame(
+			[
+				'Scanfully waited 2 seconds with the maintenance page up for a WP-Cron run in progress to end.',
+				'The site showed WordPress\'s maintenance page for 2 seconds while the files were replaced.',
+			],
+			$run->log_lines()
+		);
+	}
+
+	public function test_a_stale_lock_or_one_far_ahead_is_not_waited_for(): void {
+		$up = [];
+		$this->cron_locks(
+			[
+				self::cron_lock( $this->now - 60 ),
+				self::cron_lock( $this->now - 3600 ),
+				self::cron_lock( $this->now + 11 * 60 ),
+				'not a time',
+			],
+			$up
+		);
+		$run = $this->job_run();
+		for ( $i = 0; $i < 4; $i++ ) {
+			$this->replace( Maintenance::plugin( self::PLUGIN, $run ), 0 );
+		}
+
+		$this->assertCount( 4, $up, 'one read for each replace' );
+		$this->assertSame( [], $this->slept, 'WordPress starts a new run over a lock older than WP_CRON_LOCK_TIMEOUT, and ignores one more than 10 minutes ahead' );
+	}
+
+	public function test_the_job_s_own_lock_is_not_waited_for_inside_wp_cron(): void {
+		$up                       = [];
+		$lock                     = self::cron_lock( $this->now - 5 );
+		$this->doing_cron         = true;
+		$GLOBALS['doing_wp_cron'] = $lock;
+		$this->cron_locks( [ $lock ], $up );
+		$run = $this->job_run();
+
+		$this->replace( Maintenance::plugin( self::PLUGIN, $run ) );
+
+		$this->assertSame( [ true ], $up );
+		$this->assertSame( [], $this->slept, 'the job runs inside the WP-Cron run that holds the lock' );
+		$this->assertCount( 1, $run->log_lines() );
+	}
+
+	public function test_inside_wp_cron_another_run_s_lock_is_waited_for(): void {
+		$up               = [];
+		$this->doing_cron = true;
+		// A run that took the lock over, and WP-CLI's cron event run,
+		// which counts as WP-Cron without a lock of its own.
+		$GLOBALS['doing_wp_cron'] = self::cron_lock( $this->now - 70 );
+		$this->cron_locks( [ self::cron_lock( $this->now - 1 ), '' ], $up );
+		$this->replace( Maintenance::plugin( self::PLUGIN, $this->job_run() ) );
+		unset( $GLOBALS['doing_wp_cron'] );
+		$this->cron_locks( [ self::cron_lock( $this->now - 1 ), '' ], $up );
+		$this->replace( Maintenance::plugin( self::PLUGIN, $this->job_run() ) );
+
+		$this->assertSame( [ 0.2, 0.2 ], $this->slept );
+	}
+
+	/**
+	 * @runInSeparateProcess
+	 * @preserveGlobalState disabled
+	 */
+	public function test_with_alternate_wp_cron_a_lock_inside_wp_cron_is_the_job_s_own(): void {
+		define( 'ALTERNATE_WP_CRON', true );
+		$up               = [];
+		$this->doing_cron = true;
+		$this->cron_locks( [ self::cron_lock( $this->now - 1 ) ], $up );
+
+		$this->replace( Maintenance::plugin( self::PLUGIN, $this->job_run() ) );
+
+		$this->assertSame( [], $this->slept, 'wp-cron.php runs inside spawn_cron() then, and its key is not global' );
+	}
+
+	public function test_a_lock_that_outlasts_the_limit_is_waited_for_no_longer_than_it(): void {
+		$up   = [];
+		$lock = self::cron_lock( $this->now - 1 );
+		$this->cron_locks( array_fill( 0, 200, $lock ), $up );
+		$run = $this->job_run();
+
+		$this->replace( Maintenance::plugin( self::PLUGIN, $run ) );
+
+		$this->assertSame( (float) Maintenance::CRON_WAIT, round( array_sum( $this->slept ), 6 ) );
+		$this->assertLessThanOrEqual( 51, count( $up ), 'about every 0.2 seconds' );
+		$this->assertSame( [ true ], $this->maintenance_at_replace, 'the files are replaced all the same' );
+		$this->assertSame(
+			[
+				'Scanfully waited 10 seconds, the longest it waits, with the maintenance page up for a WP-Cron run in progress to end, and went on with the run still in progress.',
+				'The site showed WordPress\'s maintenance page for 10 seconds while the files were replaced.',
+			],
+			$run->log_lines()
+		);
+	}
+
+	public function test_a_replace_outside_the_upgrader_waits_too(): void {
+		$up = [];
+		$this->cron_locks( [ self::cron_lock( $this->now - 1 ), self::cron_lock( $this->now - 1 ) ], $up );
+		$run         = $this->job_run();
+		$maintenance = Maintenance::plugin( self::PLUGIN, $run );
+		$maintenance->watch( $this->upgrader() );
+		$maintenance->end();
+
+		$maintenance->during(
+			function (): void {
+				$this->assertSame( 1000.4, round( $this->now, 6 ), 'after the wait' );
+			},
+			'the version before was put back'
+		);
+
+		$this->assertSame( 'Scanfully waited less than a second with the maintenance page up for a WP-Cron run in progress to end.', $run->log_lines()[0] );
+	}
+
+	public function test_with_an_external_object_cache_the_lock_is_read_past_the_request_s_copy(): void {
+		$lock                   = self::cron_lock( $this->now - 3 );
+		Maintenance::$cron_lock = null;
+		Functions\when( 'wp_using_ext_object_cache' )->justReturn( true );
+		Functions\expect( 'wp_cache_get' )->times( 3 )->with( 'doing_cron', 'transient', true )->andReturn( $lock, $lock, false );
+		Functions\expect( 'get_transient' )->never();
+		$run = $this->job_run();
+
+		$this->replace( Maintenance::plugin( self::PLUGIN, $run ) );
+
+		$this->assertSame( [ 0.2, 0.2 ], $this->slept );
+		$this->assertStringStartsWith( 'Scanfully waited less than a second', $run->log_lines()[0] );
+	}
+
+	public function test_without_an_object_cache_the_lock_is_read_from_the_database(): void {
+		$db                     = new FakeWpdb();
+		$GLOBALS['wpdb']        = $db;
+		Maintenance::$cron_lock = null;
+		$db->add( '_transient_doing_cron', self::cron_lock( $this->now - 3 ) );
+		Functions\when( 'wp_using_ext_object_cache' )->justReturn( false );
+		Functions\expect( 'get_transient' )->never();
+		Maintenance::$sleeper = function ( float $seconds ) use ( $db ): void {
+			$this->slept[] = $seconds;
+			$this->now    += $seconds;
+			if ( 3 === count( $this->slept ) ) {
+				// wp-cron.php deletes its lock as the run ends.
+				unset( $db->rows['_transient_doing_cron'] );
+			}
+		};
+
+		$this->replace( Maintenance::plugin( self::PLUGIN, $this->job_run() ) );
+
+		$this->assertSame( [ 0.2, 0.2, 0.2 ], $this->slept );
 	}
 
 	public function test_without_the_maintenance_switch_nothing_is_written(): void {

@@ -144,7 +144,8 @@ namespace {
 	if ( ! class_exists( 'Automatic_Upgrader_Skin' ) ) {
 		/**
 		 * Stub of WordPress' background upgrader skin: collects the messages,
-		 * translating the upgrader's string keys as WordPress does.
+		 * translating the upgrader's string keys, trimming them and skipping
+		 * empty ones as WordPress does.
 		 */
 		class Automatic_Upgrader_Skin extends WP_Upgrader_Skin {
 			/**
@@ -172,7 +173,11 @@ namespace {
 				if ( is_object( $this->upgrader ) && isset( $this->upgrader->strings[ $feedback ] ) ) {
 					$feedback = $this->upgrader->strings[ $feedback ];
 				}
-				$this->messages[] = $args ? vsprintf( $feedback, $args ) : $feedback;
+				$feedback = trim( $args ? vsprintf( $feedback, $args ) : $feedback );
+				if ( '' === $feedback ) {
+					return;
+				}
+				$this->messages[] = $feedback;
 			}
 
 			/**
