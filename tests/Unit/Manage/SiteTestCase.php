@@ -11,9 +11,11 @@ namespace Scanfully\Tests\Unit\Manage;
 
 use Brain\Monkey\Functions;
 use Scanfully\Manage\Action;
+use Scanfully\Manage\Backups;
 use Scanfully\Manage\Inventory;
 use Scanfully\Manage\JobFailed;
 use Scanfully\Manage\JobRun;
+use Scanfully\Manage\Maintenance;
 use Scanfully\Manage\UpgraderSkin;
 use Yoast\WPTestUtils\BrainMonkey\TestCase;
 
@@ -21,6 +23,8 @@ use Yoast\WPTestUtils\BrainMonkey\TestCase;
  * The fake site.
  */
 abstract class SiteTestCase extends TestCase {
+
+	use UpgraderHooks;
 
 	protected const JOB = 'b2b2b2b2-2222-4222-8222-222222222222';
 
@@ -83,6 +87,24 @@ abstract class SiteTestCase extends TestCase {
 	public array $installs = [];
 
 	/**
+	 * What the fake upgrader's rollback() does: takes the kind
+	 * (plugin_rollback or theme_rollback), the plugin file or stylesheet,
+	 * the package, the fake upgrader and the args, and returns the
+	 * upgrader's answer.
+	 *
+	 * @var callable
+	 */
+	public $rollback;
+
+	/**
+	 * The calls of rollback(): kind, plugin file or stylesheet, package and
+	 * args.
+	 *
+	 * @var array<int, array{0: string, 1: string, 2: string, 3: array}>
+	 */
+	public array $rollbacks = [];
+
+	/**
 	 * What plugins_api() and themes_api() answer: takes the kind and the args.
 	 *
 	 * @var callable
@@ -124,6 +146,21 @@ abstract class SiteTestCase extends TestCase {
 	 */
 	public array $theme_errors = [];
 
+	/**
+	 * The site options: the automatic update lists, the noted copies, and
+	 * the backups' index and key.
+	 *
+	 * @var array<string, mixed>
+	 */
+	public array $site_options = [];
+
+	/**
+	 * The site options add_site_option() stored, in turn.
+	 *
+	 * @var string[]
+	 */
+	public array $added = [];
+
 	protected function setUp(): void {
 		parent::setUp();
 		$this->made_content = ! is_dir( ABSPATH . 'wp-content' );
@@ -137,7 +174,8 @@ abstract class SiteTestCase extends TestCase {
 			'stylesheet' => 'twentyfive',
 			'template'   => 'twentyfive',
 		];
-		$this->run     = new JobRun( self::JOB, null, $this->tmp . '/.maintenance' );
+		$this->run     = new JobRun( self::JOB, null, $this->maintenance_file() );
+		$this->keep_upgrader_hooks();
 
 		Inventory::$source = fn(): array => [
 			'plugins'      => array_map(
@@ -152,6 +190,7 @@ abstract class SiteTestCase extends TestCase {
 			'translations' => [],
 		];
 		$this->install    = static fn() => true;
+		$this->rollback   = static fn() => true;
 		$this->wporg      = static fn() => new \WP_Error( 'plugins_api_failed', 'Plugin not found.' );
 		$this->activate   = function ( string $file ) {
 			$this->active[ $file ] = true;
@@ -192,6 +231,8 @@ abstract class SiteTestCase extends TestCase {
 			}
 		);
 		Functions\when( 'get_option' )->alias( fn( string $name ) => $this->options[ $name ] ?? false );
+		Functions\when( 'get_stylesheet' )->alias( fn() => $this->options['stylesheet'] ?? '' );
+		Functions\when( 'get_template' )->alias( fn() => $this->options['template'] ?? '' );
 		Functions\when( 'switch_theme' )->alias(
 			function ( string $stylesheet ): void {
 				$this->options['stylesheet'] = $stylesheet;
@@ -230,16 +271,51 @@ abstract class SiteTestCase extends TestCase {
 		Functions\when( 'wp_generate_uuid4' )->alias( fn() => 'e1e1e1e1-1111-4111-8111-' . bin2hex( random_bytes( 6 ) ) );
 		Functions\when( 'wp_delete_file' )->alias(
 			static function ( string $file ): void {
-				if ( is_file( $file ) ) {
+				if ( is_file( $file ) || is_link( $file ) ) {
 					unlink( $file );
 				}
 			}
 		);
+		Functions\when( 'get_site_option' )->alias( fn( string $name, $default = false ) => $this->site_options[ $name ] ?? $default );
+		Functions\when( 'add_site_option' )->alias(
+			function ( string $name, $value ): bool {
+				if ( array_key_exists( $name, $this->site_options ) ) {
+					return false;
+				}
+				$this->site_options[ $name ] = $value;
+				$this->added[]               = $name;
+				return true;
+			}
+		);
+		Functions\when( 'update_site_option' )->alias(
+			function ( string $name, $value ): bool {
+				$this->site_options[ $name ] = $value;
+				return true;
+			}
+		);
+		Functions\when( 'delete_site_option' )->alias(
+			function ( string $name ): bool {
+				unset( $this->site_options[ $name ] );
+				return true;
+			}
+		);
+		Functions\when( 'wp_mkdir_p' )->alias( static fn( string $dir ): bool => is_dir( $dir ) || mkdir( $dir, 0777, true ) );
+		Functions\when( 'wp_is_writable' )->alias( 'is_writable' );
+		// The disk of the fixtures may be fuller than a site's.
+		Backups::$free_space = static fn(): float => 100.0 * 1024 * 1024 * 1024;
+		// No WP-Cron run in progress while a replace has the maintenance page up.
+		Maintenance::$cron_lock = static fn(): string => '';
 	}
 
 	protected function tearDown(): void {
-		Action::$upgraders = null;
-		Inventory::$source = null;
+		Action::$upgraders      = null;
+		Inventory::$source      = null;
+		Maintenance::$cron_lock = null;
+		Backups::$free_space  = null;
+		Backups::$extensions  = null;
+		Backups::$chunk       = null;
+		// The backups a test kept, and what this process noted of them.
+		Backups::remove_all();
 		foreach ( $this->made_plugins as $slug ) {
 			$this->remove( WP_PLUGIN_DIR . '/' . $slug );
 		}
@@ -248,6 +324,15 @@ abstract class SiteTestCase extends TestCase {
 		}
 		$this->remove( $this->tmp );
 		parent::tearDown();
+	}
+
+	/**
+	 * The maintenance file of the test's runs.
+	 *
+	 * @return string
+	 */
+	public function maintenance_file(): string {
+		return $this->tmp . '/.maintenance';
 	}
 
 	/**
@@ -277,6 +362,9 @@ abstract class SiteTestCase extends TestCase {
 	public function write_plugin( string $slug, string $version ): void {
 		if ( ! is_dir( WP_PLUGIN_DIR . '/' . $slug ) ) {
 			mkdir( WP_PLUGIN_DIR . '/' . $slug );
+		}
+		// Also a folder an interrupted run left: it is listed and removed.
+		if ( ! in_array( $slug, $this->made_plugins, true ) ) {
 			$this->made_plugins[] = $slug;
 		}
 		file_put_contents( WP_PLUGIN_DIR . "/$slug/$slug.php", "<?php\n/**\n * Plugin Name: Fixture $slug\n * Version: $version\n */\n" );
@@ -335,7 +423,8 @@ abstract class SiteTestCase extends TestCase {
 }
 
 /**
- * Stands in for Plugin_Upgrader and Theme_Upgrader's install().
+ * Stands in for Plugin_Upgrader and Theme_Upgrader's install(), and the
+ * rollback upgraders' rollback().
  */
 final class FakeInstaller {
 
@@ -368,6 +457,14 @@ final class FakeInstaller {
 	public string $installed = '';
 
 	/**
+	 * Whether WordPress's upgrader leaves maintenance mode to the caller, as
+	 * in a bulk update.
+	 *
+	 * @var bool
+	 */
+	public bool $bulk = false;
+
+	/**
 	 * Constructor.
 	 *
 	 * @param string       $kind The kind.
@@ -390,6 +487,31 @@ final class FakeInstaller {
 	public function install( string $package ) {
 		$this->site->installs[] = [ $this->kind, $package ];
 		return ( $this->site->install )( $this->kind, $package, $this );
+	}
+
+	/**
+	 * Put a package of an installed plugin or theme in place of it.
+	 *
+	 * @param string $item    The plugin file or stylesheet.
+	 * @param string $package The package.
+	 * @param array  $args    The args: version.
+	 *
+	 * @return mixed
+	 */
+	public function rollback( string $item, string $package, array $args = [] ) {
+		$this->site->rollbacks[] = [ $this->kind, $item, $package, $args ];
+		return ( $this->site->rollback )( $this->kind, $item, $package, $this, $args );
+	}
+
+	/**
+	 * WordPress's maintenance switch.
+	 *
+	 * @param bool $enable Whether to turn it on.
+	 *
+	 * @return void
+	 */
+	public function maintenance_mode( bool $enable ): void {
+		$this->site->maintenance_mode( $enable );
 	}
 
 	/**

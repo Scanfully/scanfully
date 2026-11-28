@@ -107,6 +107,10 @@ register_deactivation_hook(
 		}
 		\Scanfully\Cron\Controller::clear_scheduled_events();
 
+		// Backups of plugins and themes are only of use through Scanfully
+		// Manage: they go with the plugin (on a network, with the network's).
+		\Scanfully\Manage\Backups::deactivated( (bool) $network_wide );
+
 		// The must-use plugin serves the whole network: remove it when the
 		// plugin is deactivated on a single site or for the whole network.
 		// On a network site it does nothing while the plugin is inactive there.

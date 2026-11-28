@@ -142,6 +142,9 @@ class Main {
 		/** A new site data report when a site of a connected network changes. */
 		Health\Subsites::setup();
 
+		/** Whether the plugins' files differ from wordpress.org's copy, checked in the background. */
+		Health\PluginChecksums::setup();
+
 		/** The subsites a connected network monitors: where their data goes, and their reports. */
 		Connect\Children::setup();
 		Health\SubsiteReport::setup();

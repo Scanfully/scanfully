@@ -26,11 +26,25 @@ final class CapabilitiesTest extends TestCase {
 	 */
 	private $dir;
 
+	/**
+	 * Whether the test made the fixtures' wp-content folder.
+	 *
+	 * @var bool
+	 */
+	private bool $made_content = false;
+
 	protected function set_up(): void {
 		parent::set_up();
 
 		$this->dir = sys_get_temp_dir() . '/scanfully-capabilities-' . uniqid( '', true );
 		mkdir( $this->dir );
+		// The backups' check needs a writable wp-content, as every site has.
+		// The fixtures' folder is there only while a test needs it: in a
+		// fresh checkout no test before this one made it.
+		$this->made_content = ! is_dir( WP_CONTENT_DIR );
+		if ( $this->made_content ) {
+			mkdir( WP_CONTENT_DIR, 0777, true );
+		}
 		unset( $GLOBALS['scanfully_test_action_scheduler'] );
 
 		Functions\when( 'wp_is_file_mod_allowed' )->justReturn( true );
@@ -42,14 +56,18 @@ final class CapabilitiesTest extends TestCase {
 		Functions\when( 'get_users' )->justReturn( [] );
 		// A site that is not connected, unless a test connects it.
 		Functions\when( 'get_option' )->justReturn( false );
-		if ( ! defined( 'WP_CONTENT_DIR' ) ) {
-			define( 'WP_CONTENT_DIR', sys_get_temp_dir() . '/scanfully-capabilities-content' );
-		}
+		$GLOBALS['wp_version'] = '7.1.3';
+		// PHP has native sodium and ZipArchive, as most do.
+		\Scanfully\Manage\Backups::$extensions = static fn(): bool => true;
 	}
 
 	protected function tear_down(): void {
-		unset( $GLOBALS['scanfully_test_action_scheduler'] );
+		\Scanfully\Manage\Backups::$extensions = null;
+		unset( $GLOBALS['scanfully_test_action_scheduler'], $GLOBALS['wp_version'] );
 		$this->remove( $this->dir );
+		if ( $this->made_content ) {
+			$this->remove( WP_CONTENT_DIR );
+		}
 		parent::tear_down();
 	}
 
@@ -78,7 +96,7 @@ final class CapabilitiesTest extends TestCase {
 		$this->assertSame(
 			[
 				'plugin_version' => SCANFULLY_VERSION,
-				'actions' => [ 'ping', 'update_plugin', 'update_theme', 'update_core', 'update_translations', 'install_plugin', 'install_theme', 'install_plugin_upload', 'install_theme_upload', 'activate_plugin', 'deactivate_plugin', 'switch_theme', 'delete_plugin', 'delete_theme' ],
+				'actions' => [ 'ping', 'update_plugin', 'update_theme', 'update_core', 'update_translations', 'install_plugin', 'install_theme', 'install_plugin_upload', 'install_theme_upload', 'activate_plugin', 'deactivate_plugin', 'switch_theme', 'delete_plugin', 'delete_theme', 'rollback_plugin', 'rollback_theme' ],
 				'file_mods_allowed' => true,
 				'auto_updater_enabled' => true,
 				'fs_method' => 'direct',
@@ -93,10 +111,24 @@ final class CapabilitiesTest extends TestCase {
 					'translations' => false,
 					'core'         => false,
 				],
+				'backups' => [
+					'available' => true,
+					'reason'    => null,
+				],
 			],
 			array_diff_key( Capabilities::get(), [ 'mu_plugin_writable' => true ] )
 		);
 		$this->assertIsBool( Capabilities::get()['mu_plugin_writable'] );
+	}
+
+	public function test_rollbacks_are_left_out_before_wordpress_6_3(): void {
+		$GLOBALS['wp_version'] = '6.2.2';
+
+		$actions = Capabilities::get()['actions'];
+
+		$this->assertNotContains( 'rollback_plugin', $actions );
+		$this->assertNotContains( 'rollback_theme', $actions );
+		$this->assertContains( 'update_plugin', $actions );
 	}
 
 	public function test_the_actions_key_is_a_list_even_when_empty(): void {
@@ -295,7 +327,7 @@ final class CapabilitiesTest extends TestCase {
 		$capabilities = OptionsController::with_scope( true, [ Capabilities::class, 'get' ] );
 		$this->assertSame( 'network', $capabilities['connection_kind'] );
 		$this->assertSame(
-			[ 'ping', 'update_plugin', 'update_theme', 'update_core', 'update_translations', 'install_plugin', 'install_theme', 'install_plugin_upload', 'install_theme_upload', 'delete_plugin', 'delete_theme', 'login' ],
+			[ 'ping', 'update_plugin', 'update_theme', 'update_core', 'update_translations', 'install_plugin', 'install_theme', 'install_plugin_upload', 'install_theme_upload', 'delete_plugin', 'delete_theme', 'rollback_plugin', 'rollback_theme', 'login' ],
 			$capabilities['actions'],
 			'activating, deactivating and switching themes act per site: not on a network'
 		);

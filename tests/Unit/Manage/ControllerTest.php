@@ -7,6 +7,7 @@
 
 namespace Scanfully\Tests\Unit\Manage;
 
+use Brain\Monkey\Actions;
 use Brain\Monkey\Filters;
 use Brain\Monkey\Functions;
 use Scanfully\Connect\Address;
@@ -680,7 +681,8 @@ final class ControllerTest extends TestCase {
 	public function test_a_job_s_result_asks_for_a_report_outside_the_window_of_the_api_s_syncs(): void {
 		// The API asked for a sync a minute ago: its window holds for five
 		// minutes, and this trigger neither waits for it nor uses it up.
-		$this->transients['scanfully_sync_last_run'] = time() - 60;
+		$last                                        = time() - 60;
+		$this->transients['scanfully_sync_last_run'] = $last;
 		$this->jobs( [ array_merge( self::ping( [ 'sub' => 'frobnicate' ] ), [ 'action' => 'frobnicate' ] ) ] );
 		$this->answers[ 'POST /manage/jobs/' . self::JOB . '/result' ] = [
 			'code' => 200,
@@ -695,7 +697,7 @@ final class ControllerTest extends TestCase {
 		$this->assertSame( Ledger::REPORTED, Ledger::get( self::JOB )['state'] ?? '' );
 		$this->assertTrue( $this->pending( \Scanfully\Cron\Controller::ACTION_SYNC_SITE_HEALTH ), 'the site reports after the result' );
 		$this->assertCount( $dispatched + 1, $GLOBALS['scanfully_test_action_scheduler']['dispatched'], 'and the queue runner starts now' );
-		$this->assertSame( time() - 60, $this->transients['scanfully_sync_last_run'], 'the window of the API\'s syncs is left as it was' );
+		$this->assertSame( $last, $this->transients['scanfully_sync_last_run'], 'the window of the API\'s syncs is left as it was' );
 	}
 
 	public function test_a_ping_asks_for_no_report(): void {
@@ -2566,5 +2568,131 @@ final class ControllerTest extends TestCase {
 			'core'         => [ 'installed' => '7.1.3' ],
 			'translations' => [ 'available' => 1 ],
 		];
+	}
+
+	public function test_the_setup_keeps_a_request_of_a_jobs_site_check_from_starting_wp_cron(): void {
+		add_action( 'init', 'wp_cron' );
+		$_REQUEST['wp_scrape_key']   = 'k';
+		$_REQUEST['wp_scrape_nonce'] = 'n';
+
+		try {
+			Controller::setup();
+		} finally {
+			unset( $_REQUEST['wp_scrape_key'], $_REQUEST['wp_scrape_nonce'] );
+		}
+
+		$this->assertFalse( has_action( 'init', 'wp_cron' ) );
+	}
+
+	/**
+	 * Run the early poke check for a request, and say whether WordPress
+	 * still schedules its WP-Cron spawn.
+	 *
+	 * @param string               $uri    The request URI.
+	 * @param array<string, mixed> $get    The query parameters, as PHP parsed them.
+	 * @param string               $prefix The REST prefix.
+	 *
+	 * @return bool
+	 */
+	private function starts_wp_cron( string $uri, array $get = [], string $prefix = 'wp-json' ): bool {
+		Functions\when( 'rest_get_url_prefix' )->justReturn( $prefix );
+		Functions\when( 'wp_unslash' )->alias( 'stripslashes' );
+		add_action( 'init', 'wp_cron' );
+		$server = $_SERVER;
+		$query  = $_GET; // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Kept to put back after the test.
+		if ( '' !== $uri ) {
+			$_SERVER['REQUEST_URI'] = $uri;
+		}
+		$_GET = $get;
+		try {
+			Controller::no_cron_in_poke();
+		} finally {
+			$_SERVER = $server;
+			$_GET    = $query;
+		}
+
+		return false !== has_action( 'init', 'wp_cron' );
+	}
+
+	/**
+	 * The requests of a poke, as WordPress routes them.
+	 *
+	 * @return array<string, array{0: string, 1?: array<string, mixed>, 2?: string}>
+	 */
+	public static function poke_requests(): array {
+		return [
+			'the REST path'                      => [ '/wp-json/scanfully/v1/manage' ],
+			'a site in a folder'                 => [ '/blog/wp-json/scanfully/v1/manage' ],
+			'a trailing slash and a query'       => [ '/wp-json/scanfully/v1/manage/?_=1' ],
+			'after index.php'                    => [ '/index.php/wp-json/scanfully/v1/manage' ],
+			'encoded slashes and another case'   => [ '/wp-json/Scanfully%2Fv1%2FManage' ],
+			'another REST prefix'                => [ '/api/scanfully/v1/manage', [], 'api' ],
+			'the rest_route parameter'           => [ '/?rest_route=%2Fscanfully%2Fv1%2Fmanage', [ 'rest_route' => '/scanfully/v1/manage' ] ],
+			'a rest_route encoded twice'         => [ '/?rest_route=%252Fscanfully%252Fv1%252Fmanage', [ 'rest_route' => '%2Fscanfully%2Fv1%2Fmanage' ] ],
+			'a rest_route with a trailing slash' => [ '/index.php', [ 'rest_route' => '/scanfully/v1/manage/' ] ],
+		];
+	}
+
+	/**
+	 * @dataProvider poke_requests
+	 *
+	 * @param string               $uri    The request URI.
+	 * @param array<string, mixed> $get    The query parameters.
+	 * @param string               $prefix The REST prefix.
+	 */
+	public function test_a_poke_starts_no_wp_cron( string $uri, array $get = [], string $prefix = 'wp-json' ): void {
+		$this->assertFalse( $this->starts_wp_cron( $uri, $get, $prefix ) );
+	}
+
+	/**
+	 * Requests that are no poke.
+	 *
+	 * @return array<string, array{0: string, 1?: array<string, mixed>}>
+	 */
+	public static function other_requests(): array {
+		return [
+			'the home page'                      => [ '/' ],
+			'the sync route'                     => [ '/wp-json/scanfully/v1/sync' ],
+			'a route that starts like the poke'  => [ '/wp-json/scanfully/v1/manage-later' ],
+			'the poke route under another path'  => [ '/scanfully/v1/manage' ],
+			'the queue runner that runs the job' => [ '/wp-admin/admin-ajax.php?action=as_async_request_queue_runner&nonce=abc' ],
+			'another rest_route'                 => [ '/?rest_route=/scanfully/v1/scopes', [ 'rest_route' => '/scanfully/v1/scopes' ] ],
+			'a rest_route that is no string'     => [ '/', [ 'rest_route' => [ '/scanfully/v1/manage' ] ] ],
+			'the command line'                   => [ '' ],
+		];
+	}
+
+	/**
+	 * @dataProvider other_requests
+	 *
+	 * @param string               $uri The request URI.
+	 * @param array<string, mixed> $get The query parameters.
+	 */
+	public function test_any_other_request_starts_wp_cron_as_usual( string $uri, array $get = [] ): void {
+		$this->assertTrue( $this->starts_wp_cron( $uri, $get ) );
+	}
+
+	public function test_the_setup_keeps_a_poke_from_starting_wp_cron(): void {
+		Functions\when( 'rest_get_url_prefix' )->justReturn( 'wp-json' );
+		Functions\when( 'wp_unslash' )->alias( 'stripslashes' );
+		add_action( 'init', 'wp_cron' );
+		$server                 = $_SERVER;
+		$_SERVER['REQUEST_URI'] = '/wp-json/scanfully/v1/manage';
+
+		try {
+			Controller::setup();
+		} finally {
+			$_SERVER = $server;
+		}
+
+		$this->assertFalse( has_action( 'init', 'wp_cron' ) );
+	}
+
+	public function test_a_poke_removes_the_wp_cron_spawn_of_its_request_whatever_it_answers(): void {
+		// Since WordPress 6.9 the spawn waits for the end of the request.
+		Actions\expectRemoved( 'shutdown' )->twice()->with( '_wp_cron', 10 );
+
+		$this->assertSame( 200, Controller::handle_poke()->get_status() );
+		$this->assertSame( 429, Controller::handle_poke()->get_status(), 'a poke within the window' );
 	}
 }

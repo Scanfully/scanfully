@@ -15,7 +15,10 @@ namespace Scanfully\Health;
  * has a package to download for it, the host the package comes from, its
  * requirements and whether WordPress updates it by itself; WordPress core
  * with its latest release and the latest release of its own major line; and
- * how many translation updates wait.
+ * how many translation updates wait. Per plugin also whether its files differ
+ * from wordpress.org's copy of its version (see PluginChecksums), and per
+ * plugin and theme whether its automatic updates are forced on by something
+ * other than the site's auto-updates setting.
  *
  * Everything comes from WordPress's own update transients and the plugin
  * and theme headers, as the Updates screen shows them: no request of our
@@ -39,7 +42,7 @@ final class Inventory {
 	 * @param string               $plugin_path The plugin's file, relative to the plugins folder.
 	 * @param array<string, mixed> $headers     The plugin's headers, as get_plugins() returns them.
 	 *
-	 * @return array{package: bool|null, source: string|null, requires_php: string|null, requires_wp: string|null, update_requires_php: string|null, update_requires_wp: string|null, auto_update: bool|null}
+	 * @return array{package: bool|null, source: string|null, requires_php: string|null, requires_wp: string|null, update_requires_php: string|null, update_requires_wp: string|null, auto_update: bool|null, auto_update_forced: bool|null, files: array|null}
 	 */
 	public static function plugin_fields( $updates, string $plugin_path, array $headers ): array {
 		$update = self::update_entry( $updates, $plugin_path );
@@ -49,7 +52,12 @@ final class Inventory {
 			[
 				'requires_php' => self::text( $headers['RequiresPHP'] ?? null ),
 				'requires_wp' => self::text( $headers['RequiresWP'] ?? null ),
-				'auto_update' => self::auto_update( 'plugin', $plugin_path, self::plugin_payload( $updates, $plugin_path, $headers ) ),
+			],
+			self::auto_update( 'plugin', $plugin_path, self::plugin_payload( $updates, $plugin_path, $headers ) ),
+			[
+				// Whether the files differ from wordpress.org's copy of this
+				// version; null when unknown.
+				'files' => PluginChecksums::report( $plugin_path, trim( (string) ( $headers['Version'] ?? '' ) ) ),
 			]
 		);
 	}
@@ -83,8 +91,8 @@ final class Inventory {
 					'parent' => '' !== $template && $template !== $stylesheet ? $template : null,
 					'requires_php' => self::text( $theme->get( 'RequiresPHP' ) ),
 					'requires_wp' => self::text( $theme->get( 'RequiresWP' ) ),
-					'auto_update' => self::auto_update( 'theme', $stylesheet, self::theme_payload( $updates, $stylesheet, $theme ) ),
 				],
+				self::auto_update( 'theme', $stylesheet, self::theme_payload( $updates, $stylesheet, $theme ) ),
 				self::update_fields( $update )
 			);
 		}
@@ -333,31 +341,52 @@ final class Inventory {
 	 * may force it either way. The filesystem and version control checks of
 	 * a real background update are left out. Null when WordPress cannot say.
 	 *
+	 * The auto_update_forced field says whether that answer is yes without
+	 * the site's auto-updates setting (the auto_update_plugins or
+	 * auto_update_themes option the Plugins and Themes screens change): the
+	 * update offer's own flag, or a filter (often set from a constant) that
+	 * turns it on. Turning the setting off then does not stop the updates.
+	 * For an item in the setting the filter is asked once more as if it were
+	 * not. False when automatic updates are off, null when WordPress cannot
+	 * say.
+	 *
 	 * @param string $type    plugin or theme.
 	 * @param string $key     The plugin's file or the theme's stylesheet.
 	 * @param object $payload The item, padded as WordPress pads it.
 	 *
-	 * @return bool|null
+	 * @return array{auto_update: bool|null, auto_update_forced: bool|null}
 	 */
-	private static function auto_update( string $type, string $key, $payload ): ?bool {
+	private static function auto_update( string $type, string $key, $payload ): array {
 		if ( ! function_exists( 'wp_is_auto_update_enabled_for_type' ) && defined( 'ABSPATH' ) && file_exists( ABSPATH . 'wp-admin/includes/update.php' ) ) {
 			require_once ABSPATH . 'wp-admin/includes/update.php';
 		}
 		if ( ! function_exists( 'wp_is_auto_update_enabled_for_type' ) ) {
-			return null;
+			return [
+				'auto_update' => null,
+				'auto_update_forced' => null,
+			];
 		}
 
-		$update = ! empty( $payload->autoupdate );
-		if ( ! $update && wp_is_auto_update_enabled_for_type( $type ) ) {
-			$enabled = get_site_option( 'auto_update_' . $type . 's', [] );
-			$update  = in_array( $key, (array) $enabled, true );
-		}
-		if ( ! empty( $payload->disable_autoupdate ) ) {
-			$update = false;
-		}
+		$flag      = ! empty( $payload->autoupdate ) && empty( $payload->disable_autoupdate );
+		$in_option = wp_is_auto_update_enabled_for_type( $type )
+			&& in_array( $key, (array) get_site_option( 'auto_update_' . $type . 's', [] ), true );
+		$update    = ( $flag || $in_option ) && empty( $payload->disable_autoupdate );
 
 		// phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- WordPress core's own filter.
-		return (bool) apply_filters( 'auto_update_' . $type, $update, $payload );
+		$update = (bool) apply_filters( 'auto_update_' . $type, $update, $payload );
+		if ( ! $update ) {
+			$forced = false;
+		} elseif ( ! $in_option ) {
+			$forced = true;
+		} else {
+			// phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- WordPress core's own filter.
+			$forced = (bool) apply_filters( 'auto_update_' . $type, $flag, $payload );
+		}
+
+		return [
+			'auto_update' => $update,
+			'auto_update_forced' => $forced,
+		];
 	}
 
 	/**

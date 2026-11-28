@@ -136,6 +136,13 @@ final class UninstallTest extends TestCase {
 				return [ 'response' => [ 'code' => 204 ] ];
 			}
 		);
+		Functions\when( 'wp_delete_file' )->alias(
+			static function ( string $file ): void {
+				if ( is_file( $file ) || is_link( $file ) ) {
+					unlink( $file );
+				}
+			}
+		);
 		Functions\when( 'wp_remote_retrieve_response_code' )->alias( static fn( $resp ) => $resp instanceof \WP_Error ? '' : $resp['response']['code'] );
 
 		$GLOBALS['wpdb'] = new FakeUninstallDb(
@@ -352,6 +359,24 @@ final class UninstallTest extends TestCase {
 		$this->assertSame( 1, $this->blog );
 	}
 
+	public function test_a_site_forgets_its_plugin_file_checks(): void {
+		$this->options[1]['scanfully_plugin_checksums'] = [ 'akismet/akismet.php' => [ 'version' => '5.3' ] ];
+
+		$this->uninstall();
+
+		$this->assertSame( [], $this->left( 1 ) );
+	}
+
+	public function test_a_network_forgets_its_plugin_file_checks(): void {
+		$this->multisite          = true;
+		$this->options[1]['home'] = 'https://network.test';
+		$this->site_options       = [ 'scanfully_plugin_checksums' => [ 'akismet/akismet.php' => [ 'version' => '5.3' ] ] ];
+
+		$this->uninstall();
+
+		$this->assertSame( [], $this->site_options );
+	}
+
 	public function test_the_network_itself_revokes_its_connection_and_each_site_its_own(): void {
 		$this->multisite          = true;
 		$this->options[1]['home'] = 'https://network.test';
@@ -363,6 +388,7 @@ final class UninstallTest extends TestCase {
 			'scanfully_connect_access_token'  => 'sfy_sat_net',
 			'scanfully_connect_refresh_token' => 'sfy_srt_net',
 			'scanfully_connect_address'       => hash( 'sha256', 'network.test' ),
+			'scanfully_manage_rollback_backups' => [ 'plugins/classic-editor' ],
 		];
 		$this->answers      = [ '/sites/net-site/connect/revoke' => 401 ];
 
@@ -379,8 +405,60 @@ final class UninstallTest extends TestCase {
 		$this->assertSame( 'Bearer sfy_sat_net', $this->posts[0][1]['headers']['Authorization'] );
 		$this->assertSame( 'sfy_srt_net', $this->posts[1][1]['body']['token'], 'the network\'s expired access token falls back to its refresh token' );
 		$this->assertSame( 'Bearer sfy_sat_2', $this->posts[2][1]['headers']['Authorization'] );
-		$this->assertSame( [], $this->site_options );
+		$this->assertSame( [], $this->site_options, 'the connection and the copies a rollback noted' );
 		$this->assertSame( [], $this->left( 2 ) );
+	}
+
+	/**
+	 * Put backups of plugins on disk, with their index and key.
+	 *
+	 * @return string The backups' folder.
+	 */
+	private function backups(): string {
+		$base = WP_CONTENT_DIR . '/scanfully-backups';
+		mkdir( $base . '/' . str_repeat( 'a', 32 ), 0777, true );
+		file_put_contents( $base . '/.htaccess', 'Require all denied' );
+		file_put_contents( $base . '/' . str_repeat( 'a', 32 ) . '/' . str_repeat( 'b', 64 ) . '.bin', 'ciphertext' );
+		symlink( WP_CONTENT_DIR, $base . '/' . str_repeat( 'a', 32 ) . '/link' );
+		$this->site_options['scanfully_manage_backups']    = [ 'folder' => str_repeat( 'a', 32 ) ];
+		$this->site_options['scanfully_manage_backup_key'] = str_repeat( 'c', 64 );
+
+		return $base;
+	}
+
+	public function test_the_backups_their_index_and_their_key_go(): void {
+		$made = ! is_dir( WP_CONTENT_DIR );
+		$base = $this->backups();
+		try {
+			$this->uninstall();
+
+			$this->assertDirectoryDoesNotExist( $base );
+			$this->assertDirectoryExists( WP_CONTENT_DIR, 'a link inside is removed, never followed' );
+			$this->assertArrayNotHasKey( 'scanfully_manage_backups', $this->site_options );
+			$this->assertArrayNotHasKey( 'scanfully_manage_backup_key', $this->site_options );
+		} finally {
+			if ( $made && is_dir( WP_CONTENT_DIR ) ) {
+				rmdir( WP_CONTENT_DIR );
+			}
+		}
+	}
+
+	public function test_a_network_s_backups_go_once(): void {
+		$this->multisite          = true;
+		$this->options[1]['home'] = 'https://network.test';
+		$this->options[2]         = [ 'home' => 'https://network.test/shop' ];
+		$made                     = ! is_dir( WP_CONTENT_DIR );
+		$base                     = $this->backups();
+		try {
+			$this->uninstall();
+
+			$this->assertDirectoryDoesNotExist( $base );
+			$this->assertSame( [], $this->site_options );
+		} finally {
+			if ( $made && is_dir( WP_CONTENT_DIR ) ) {
+				rmdir( WP_CONTENT_DIR );
+			}
+		}
 	}
 }
 

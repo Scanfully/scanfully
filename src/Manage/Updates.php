@@ -30,6 +30,14 @@ use Scanfully\Main;
  * never installed, whether the job asks for it or WordPress offers it: the
  * job fails as not_available. Versions compare as releases, so 5.2 is 5.2.0.
  *
+ * Before a plugin or theme update replaces the files, the version on disk is
+ * kept as an encrypted backup on the site (Backups), so a rollback can bring
+ * back that exact copy; the result's backup field says whether it was kept,
+ * of which version, or why not. While the files of a plugin or theme the
+ * site loads are replaced, the site shows WordPress's maintenance page
+ * (Maintenance), as in WordPress's own bulk updates; WordPress's core
+ * upgrader switches it itself, and translations need none.
+ *
  * The Scanfully plugin updates itself the same way, with what OwnUpdate
  * adds: never through a symbolic link, with every class of the plugin
  * loaded before the upgrader replaces its files, and with the site checked
@@ -102,6 +110,24 @@ final class Updates extends Action {
 		$active  = is_plugin_active( $file );
 		$network = $active && is_multisite() && is_plugin_active_for_network( $file );
 
+		// An encrypted backup of the version on disk, so a rollback can bring
+		// back this exact copy; never of the Scanfully plugin itself.
+		$backup = [];
+		if ( ! $own ) {
+			$backup = [
+				'backup' => Backups::keep(
+					'plugin',
+					dirname( $file ),
+					$previous,
+					WP_PLUGIN_DIR . '/' . dirname( $file ),
+					$run,
+					static function () use ( $file ): string {
+						return self::plugin_version( $file );
+					}
+				),
+			];
+		}
+
 		// The Scanfully plugin updating itself: the rest of this job runs on
 		// the classes in memory, never on the new files; the site is checked
 		// before the update to compare with after it; and the update guard
@@ -122,11 +148,20 @@ final class Updates extends Action {
 		}
 		$guard_note = $guarded ? ' Scanfully\'s update guard checks the plugin on the site within a few minutes.' : '';
 
-		$skin     = new UpgraderSkin( $run );
-		$result   = self::upgrader( 'plugin', $skin )->upgrade( $file );
-		$upgraded = true === $result;
-		$after    = self::plugin_version( $file );
-		$back     = self::restore_plugin( $file, $active, $network, $upgraded, $offered, $previous, $run );
+		$skin        = new UpgraderSkin( $run );
+		$upgrader    = self::upgrader( 'plugin', $skin );
+		$maintenance = Maintenance::plugin( $file, $run );
+		$maintenance->watch( $upgrader );
+		try {
+			$result   = $upgrader->upgrade( $file );
+			$upgraded = true === $result;
+			$after    = self::plugin_version( $file );
+			$back     = self::restore_plugin( $file, $active, $network, $upgraded, $offered, $previous, $run );
+		} finally {
+			// The files are in place, or the update failed: the site check
+			// after it needs the real home page.
+			$maintenance->end();
+		}
 		if ( ! $upgraded ) {
 			$failure = self::failure_of( $result, $skin );
 			if ( '' === $after ) {
@@ -140,14 +175,14 @@ final class Updates extends Action {
 			} else {
 				$failure['message'] .= $guard_note;
 			}
-			self::fail( $failure, $previous, $after, $skin, $run, $started );
+			self::fail( $failure, $previous, $after, $skin, $run, $started, $backup );
 		}
 		if ( null !== $back ) {
 			$back['message'] .= $guard_note;
-			self::fail( $back, $previous, $after, $skin, $run, $started );
+			self::fail( $back, $previous, $after, $skin, $run, $started, $backup );
 		}
 		if ( ! self::same_version( $after, $offered ) ) {
-			self::fail( self::wrong_version( $offered, $after ), $previous, $after, $skin, $run, $started );
+			self::fail( self::wrong_version( $offered, $after ), $previous, $after, $skin, $run, $started, $backup );
 		}
 		if ( $own && null !== $before ) {
 			$crash = OwnUpdate::check_after( $before, $file, $previous, $after, $run );
@@ -162,7 +197,7 @@ final class Updates extends Action {
 			UpdateGuard::release( $run->id() );
 		}
 
-		return self::partial( $previous, $after, $skin->messages(), $run, $started );
+		return self::partial( $previous, $after, $skin->messages(), $run, $started, $backup );
 	}
 
 	/**
@@ -209,21 +244,43 @@ final class Updates extends Action {
 			return $current;
 		}
 
-		$skin   = new UpgraderSkin( $run );
-		$result = self::upgrader( 'theme', $skin )->upgrade( $stylesheet );
-		$after  = self::theme_version( $stylesheet );
+		// An encrypted backup of the version on disk, so a rollback can bring
+		// back this exact copy.
+		$backup = [
+			'backup' => Backups::keep(
+				'theme',
+				$stylesheet,
+				$previous,
+				get_theme_root( $stylesheet ) . '/' . $stylesheet,
+				$run,
+				static function () use ( $stylesheet ): string {
+					return self::theme_version( $stylesheet );
+				}
+			),
+		];
+
+		$skin        = new UpgraderSkin( $run );
+		$upgrader    = self::upgrader( 'theme', $skin );
+		$maintenance = Maintenance::theme( $stylesheet, $run );
+		$maintenance->watch( $upgrader );
+		try {
+			$result = $upgrader->upgrade( $stylesheet );
+		} finally {
+			$maintenance->end();
+		}
+		$after = self::theme_version( $stylesheet );
 		if ( true !== $result ) {
 			$failure = self::failure_of( $result, $skin );
 			if ( '' === $after ) {
 				$failure['message'] .= ' The theme\'s files are missing after the failed update.';
 			}
-			self::fail( $failure, $previous, $after, $skin, $run, $started );
+			self::fail( $failure, $previous, $after, $skin, $run, $started, $backup );
 		}
 		if ( ! self::same_version( $after, $offered ) ) {
-			self::fail( self::wrong_version( $offered, $after ), $previous, $after, $skin, $run, $started );
+			self::fail( self::wrong_version( $offered, $after ), $previous, $after, $skin, $run, $started, $backup );
 		}
 
-		return self::partial( $previous, $after, $skin->messages(), $run, $started );
+		return self::partial( $previous, $after, $skin->messages(), $run, $started, $backup );
 	}
 
 	/**
@@ -541,70 +598,5 @@ final class Updates extends Action {
 				self::partial( $previous, $previous, [], $run, $started )
 			);
 		}
-	}
-
-	/**
-	 * Switch a plugin on again when the upgrader switched it off: only when
-	 * it was active before, is inactive now, and its files are known to be
-	 * complete: the upgrade succeeded and they are the offered version, or
-	 * they are the previous version (WordPress's rollback put the old files
-	 * back). Returns a problem when the plugin stays off.
-	 *
-	 * @param string $file     The plugin file.
-	 * @param bool   $active   Whether it was active before.
-	 * @param bool   $network  Whether it was active network-wide.
-	 * @param bool   $upgraded Whether the upgrader answered success.
-	 * @param string $offered  The version offered.
-	 * @param string $previous The version before.
-	 * @param JobRun $run      The run.
-	 *
-	 * @return array{class: string, message: string}|null
-	 */
-	private static function restore_plugin( string $file, bool $active, bool $network, bool $upgraded, string $offered, string $previous, JobRun $run ): ?array {
-		if ( ! $active || ( $network ? is_plugin_active_for_network( $file ) : is_plugin_active( $file ) ) ) {
-			return null;
-		}
-		$version = self::plugin_version( $file );
-		if ( '' === $version ) {
-			return [
-				'class'   => 'filesystem',
-				'message' => 'The plugin\'s files are missing after the update, so it is no longer active.',
-			];
-		}
-		// As releases: an update server may write 5.2 where the files say 5.2.0.
-		if ( ! ( ( $upgraded && self::same_version( $version, $offered ) ) || self::same_version( $version, $previous ) ) ) {
-			return [
-				'class'   => 'package',
-				'message' => $upgraded
-					? sprintf( 'The plugin was switched off for the update, and its files now say version %s instead of %s, so Scanfully left it switched off.', $version, $offered )
-					: sprintf( 'The plugin was switched off for the update and its files say version %s after the failed update, so Scanfully left it switched off.', $version ),
-			];
-		}
-		$result = activate_plugin( $file, '', $network, true );
-		if ( is_wp_error( $result ) ) {
-			return [
-				'class'   => 'other',
-				'message' => 'The plugin was switched off for the update and could not be switched on again: ' . $result->get_error_message(),
-			];
-		}
-		$run->log( 'Scanfully switched the plugin on again after the update, as it was active before.' );
-
-		return null;
-	}
-
-	/**
-	 * The problem of an update WordPress reported done whose files say
-	 * another version.
-	 *
-	 * @param string $wanted The version asked for.
-	 * @param string $after  The version now.
-	 *
-	 * @return array{class: string, message: string}
-	 */
-	private static function wrong_version( string $wanted, string $after ): array {
-		return [
-			'class'   => 'package',
-			'message' => sprintf( 'WordPress reported the update done, but the files say version %s instead of %s.', '' === $after ? '(none)' : $after, $wanted ),
-		];
 	}
 }

@@ -55,6 +55,15 @@ class Controller {
 	public const ACTION_SEND_FONTS = 'scanfully_send_font_changes';
 
 	/**
+	 * The marker of an update event that is a return, not an update:
+	 * Scanfully Manage put the version before back after the version a job
+	 * put in place stopped the site (Manage\Rollbacks). In such an event
+	 * old_version is the version that stopped the site and version the one
+	 * that is back; the field is true, and missing on every other update.
+	 */
+	public const RESTORED = 'restored';
+
+	/**
 	 * The events
 	 *
 	 * @var Event[]
@@ -575,38 +584,15 @@ class Controller {
 				// check if a plugin is being updated.
 				if ( isset( $hook_extra['plugin'] ) ) {
 
-					$plugin_slug = $hook_extra['plugin'];
+					$plugin_slug = (string) $hook_extra['plugin'];
 
 					// don't fire for our own plugin.
 					if ( \Scanfully\Main::is_own_plugin( $plugin_slug ) ) {
 						return $result;
 					}
 
-					// get new plugin data.
-					$plugin_data = get_file_data(
-						WP_PLUGIN_DIR . '/' . $plugin_slug,
-						[
-							'Name'        => 'Plugin Name',
-							'Version'     => 'Version',
-							'Author'      => 'Author',
-							'RequiresWP'  => 'Requires at least',
-							'RequiresPHP' => 'Requires PHP',
-						]
-					);
-
 					// fire our custom action so our event system can pick it up.
-					do_action(
-						'scanfully_plugin_updated',
-						[
-							'name'         => $plugin_data['Name'] ?? '',
-							'version'      => $plugin_data['Version'] ?? '',
-							'old_version'  => $hook_extra['scanfully_old_version'] ?? '', // this is the old version number.
-							'author'       => $plugin_data['Author'] ?? '',
-							'slug'         => $plugin_slug,
-							'requires_wp'  => $plugin_data['RequiresWP'] ?? '',
-							'requires_php' => $plugin_data['RequiresPHP'] ?? '',
-						]
-					);
+					do_action( 'scanfully_plugin_updated', self::plugin_update_data( $plugin_slug, (string) ( $hook_extra['scanfully_old_version'] ?? '' ) ) );
 
 				}
 
@@ -615,6 +601,58 @@ class Controller {
 			99,
 			2
 		);
+	}
+
+	/**
+	 * The data of a plugin update event: the plugin's headers as its files
+	 * say them now, and the version before.
+	 *
+	 * @param string $plugin_slug The plugin file, relative to the plugins folder.
+	 * @param string $old_version The version before.
+	 *
+	 * @return array<string, string>
+	 */
+	public static function plugin_update_data( string $plugin_slug, string $old_version ): array {
+		$plugin_data = get_file_data(
+			WP_PLUGIN_DIR . '/' . $plugin_slug,
+			[
+				'Name'        => 'Plugin Name',
+				'Version'     => 'Version',
+				'Author'      => 'Author',
+				'RequiresWP'  => 'Requires at least',
+				'RequiresPHP' => 'Requires PHP',
+			]
+		);
+
+		return [
+			'name'         => (string) ( $plugin_data['Name'] ?? '' ),
+			'version'      => (string) ( $plugin_data['Version'] ?? '' ),
+			'old_version'  => $old_version,
+			'author'       => (string) ( $plugin_data['Author'] ?? '' ),
+			'slug'         => $plugin_slug,
+			'requires_wp'  => (string) ( $plugin_data['RequiresWP'] ?? '' ),
+			'requires_php' => (string) ( $plugin_data['RequiresPHP'] ?? '' ),
+		];
+	}
+
+	/**
+	 * Report that Scanfully Manage put the version before of a plugin back
+	 * without WordPress's upgrader, after the version a job put in place
+	 * stopped the site: the same update event as an update, so it carries the
+	 * job's id and goes out the same way, from the version that stopped the
+	 * site to the version on disk now, marked RESTORED. Never for the
+	 * Scanfully plugin itself, as its updates are not reported either.
+	 *
+	 * @param string $plugin_slug The plugin file, relative to the plugins folder.
+	 * @param string $stopped     The version that stopped the site.
+	 *
+	 * @return void
+	 */
+	public static function plugin_restored( string $plugin_slug, string $stopped ): void {
+		if ( \Scanfully\Main::is_own_plugin( $plugin_slug ) ) {
+			return;
+		}
+		do_action( 'scanfully_plugin_updated', array_merge( self::plugin_update_data( $plugin_slug, $stopped ), [ self::RESTORED => true ] ) );
 	}
 
 	/**
@@ -658,34 +696,8 @@ class Controller {
 				// check if a theme is being updated.
 				if ( isset( $hook_extra['theme'] ) ) {
 
-					$theme_slug = $hook_extra['theme'];
-
-					// the theme can live in any registered theme directory.
-					$theme_data = get_file_data(
-						get_theme_root( $theme_slug ) . '/' . $theme_slug . '/style.css',
-						[
-							'Name'        => 'Theme Name',
-							'Version'     => 'Version',
-							'Author'      => 'Author',
-							'Template'    => 'Template',
-							'RequiresWP'  => 'Requires at least',
-							'RequiresPHP' => 'Requires PHP',
-						]
-					);
-
 					// fire our custom action so our event system can pick it up.
-					do_action(
-						'scanfully_theme_updated',
-						[
-							'name'         => $theme_data['Name'] ?? '',
-							'version'      => $theme_data['Version'] ?? '',
-							'old_version'  => $hook_extra['scanfully_old_version'] ?? '', // this is the old version number.
-							'author'       => $theme_data['Author'] ?? '',
-							'slug'         => $theme_slug,
-							'requires_wp'  => $theme_data['RequiresWP'] ?? '',
-							'requires_php' => $theme_data['RequiresPHP'] ?? '',
-						]
-					);
+					do_action( 'scanfully_theme_updated', self::theme_update_data( (string) $hook_extra['theme'], (string) ( $hook_extra['scanfully_old_version'] ?? '' ) ) );
 
 				}
 
@@ -694,5 +706,53 @@ class Controller {
 			99,
 			2
 		);
+	}
+
+	/**
+	 * The data of a theme update event: the theme's headers as its style.css
+	 * says them now, and the version before.
+	 *
+	 * @param string $theme_slug  The stylesheet.
+	 * @param string $old_version The version before.
+	 *
+	 * @return array<string, string>
+	 */
+	public static function theme_update_data( string $theme_slug, string $old_version ): array {
+		// the theme can live in any registered theme directory.
+		$theme_data = get_file_data(
+			get_theme_root( $theme_slug ) . '/' . $theme_slug . '/style.css',
+			[
+				'Name'        => 'Theme Name',
+				'Version'     => 'Version',
+				'Author'      => 'Author',
+				'Template'    => 'Template',
+				'RequiresWP'  => 'Requires at least',
+				'RequiresPHP' => 'Requires PHP',
+			]
+		);
+
+		return [
+			'name'         => (string) ( $theme_data['Name'] ?? '' ),
+			'version'      => (string) ( $theme_data['Version'] ?? '' ),
+			'old_version'  => $old_version,
+			'author'       => (string) ( $theme_data['Author'] ?? '' ),
+			'slug'         => $theme_slug,
+			'requires_wp'  => (string) ( $theme_data['RequiresWP'] ?? '' ),
+			'requires_php' => (string) ( $theme_data['RequiresPHP'] ?? '' ),
+		];
+	}
+
+	/**
+	 * Report that Scanfully Manage put the version before of a theme back
+	 * without WordPress's upgrader, after the version a job put in place
+	 * stopped the site, as plugin_restored() does for a plugin.
+	 *
+	 * @param string $theme_slug The stylesheet.
+	 * @param string $stopped    The version that stopped the site.
+	 *
+	 * @return void
+	 */
+	public static function theme_restored( string $theme_slug, string $stopped ): void {
+		do_action( 'scanfully_theme_updated', array_merge( self::theme_update_data( $theme_slug, $stopped ), [ self::RESTORED => true ] ) );
 	}
 }

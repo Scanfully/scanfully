@@ -14,8 +14,9 @@ namespace Scanfully\Health;
  * connect and every sync after): the plugin version, the job actions the
  * plugin runs, whether WordPress may change files and update itself, how
  * WordPress would write files, whether the site is a network, whether Action
- * Scheduler runs, whether the must-use plugins folder is writable and the
- * software lock the site holds. Scanfully reads it before it queues a job
+ * Scheduler runs, whether the must-use plugins folder is writable, the
+ * software lock the site holds and whether it can keep backups of plugins
+ * and themes. Scanfully reads it before it queues a job
  * for the site. For one-click WP admin access it also names login among the
  * actions when the site can sign a Scanfully user in, and lists the
  * administrators a sign-in link may sign in as.
@@ -68,7 +69,7 @@ final class Capabilities {
 	/**
 	 * The capabilities object of the site data.
 	 *
-	 * @return array{plugin_version: string, actions: string[], file_mods_allowed: bool|null, auto_updater_enabled: bool|null, fs_method: string|null, multisite: bool|null, connection_kind: string|null, action_scheduler: bool|null, mu_plugin_writable: bool|null, administrators: array<int, array{id: int, login: string, display_name: string}>|null, software_lock: array{active: bool, plugins: bool, themes: bool, translations: bool, core: bool}|null}|array{} Empty while skip() runs.
+	 * @return array{plugin_version: string, actions: string[], file_mods_allowed: bool|null, auto_updater_enabled: bool|null, fs_method: string|null, multisite: bool|null, connection_kind: string|null, action_scheduler: bool|null, mu_plugin_writable: bool|null, administrators: array<int, array{id: int, login: string, display_name: string}>|null, software_lock: array{active: bool, plugins: bool, themes: bool, translations: bool, core: bool}|null, backups: array{available: bool, reason: string|null}|null}|array{} Empty while skip() runs.
 	 */
 	public static function get(): array {
 		if ( self::$skipped ) {
@@ -111,6 +112,9 @@ final class Capabilities {
 			// The software lock the connection keeps, and whether it is
 			// enforced now. That the key is there says the plugin supports it.
 			'software_lock' => self::check( [ \Scanfully\Manage\SoftwareLock::class, 'report' ] ),
+			// Whether the plugin can keep encrypted backups of plugins and
+			// themes before a Manage change replaces them, and when not, why.
+			'backups' => self::check( [ \Scanfully\Manage\Backups::class, 'capability' ] ),
 		];
 	}
 

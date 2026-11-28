@@ -78,7 +78,7 @@ final class TogglesTest extends SiteTestCase {
 		$e = $this->failure( fn() => Toggles::activate_plugin( [ 'slug' => 'hello-fixture' ], static function (): void {}, $this->run ) );
 
 		$this->assertSame( 'fatal', $e->error_class() );
-		$this->assertStringContainsString( 'The plugin generated unexpected output. Warning: something in ./wp-content/plugins/hello-fixture/x.php', $e->getMessage(), 'sanitized: no tags, no server paths' );
+		$this->assertStringContainsString( 'The plugin generated unexpected output. Warning: something in wp-content/plugins/hello-fixture/x.php', $e->getMessage(), 'sanitized: no tags, no server paths' );
 		$this->assertStringContainsString( 'Scanfully switched it off again.', $e->getMessage() );
 		$this->assertArrayNotHasKey( 'hello-fixture/hello-fixture.php', $this->active );
 		$this->assertFalse( $e->result()['active'] );
@@ -106,7 +106,7 @@ final class TogglesTest extends SiteTestCase {
 
 		$this->assertSame( 'failed', $result['state'] );
 		$this->assertSame( 'fatal', $result['error']['class'] );
-		$this->assertSame( 'The plugin stopped with a PHP error while WordPress switched it on: Call to undefined function nope() in ./wp-content/plugins/hello-fixture/hello-fixture.php:7 https://x.test/…/b The plugin stays switched off.', $result['error']['message'] );
+		$this->assertSame( 'The plugin stopped with a PHP error while WordPress switched it on: Call to undefined function nope() in wp-content/plugins/hello-fixture/hello-fixture.php:7 https://x.test/…/b The plugin stays switched off.', $result['error']['message'] );
 		$this->assertFalse( $result['result']->active );
 	}
 

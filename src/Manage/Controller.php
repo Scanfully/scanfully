@@ -121,6 +121,70 @@ class Controller {
 		add_action( 'action_scheduler_init', [ self::class, 'maybe_sync_clock' ] );
 		add_action( 'scanfully_grant_stored', [ self::class, 'sync_clock' ] );
 		add_action( 'scanfully_options_cleared', [ self::class, 'clear' ] );
+		// Backups are only of use through Scanfully Manage.
+		add_action( 'scanfully_options_cleared', [ Backups::class, 'disconnected' ] );
+		// A job's own site check starts no WP-Cron run, and neither does the
+		// poke that starts the job.
+		OwnUpdate::no_cron_in_check();
+		self::no_cron_in_poke();
+	}
+
+	/**
+	 * Keep the poke request from starting WP-Cron. The poke starts Action
+	 * Scheduler's queue runner, which runs the job a moment later in a
+	 * request of its own, and the job may replace the files of a plugin the
+	 * site loads. A WP-Cron run the poke started loads every plugin too, and
+	 * could still be loading one when the job moves its folder away: past
+	 * WordPress's maintenance check already, it would then load a class from
+	 * a half-replaced folder. WordPress hooks wp_cron() on init, which hooks
+	 * the spawn (_wp_cron()) for later in the request: on wp_loaded at
+	 * priority 20 before WordPress 6.9, which is before WordPress routes the
+	 * REST request, and on shutdown since 6.9 (on wp_loaded with
+	 * ALTERNATE_WP_CRON, which spawns on GET requests only, and a poke is a
+	 * POST). So the poke is recognised here, from the plugin's setup on
+	 * plugins_loaded, before init, by what WordPress routes later (is_poke());
+	 * handle_poke() also removes the spawn on shutdown, for a poke this
+	 * misses. A guess is enough: skipping WP-Cron for one request is
+	 * harmless, as the next one starts it. Action Scheduler's queue runner,
+	 * where the job runs, is another request and starts WP-Cron as usual.
+	 *
+	 * @return void
+	 */
+	public static function no_cron_in_poke(): void {
+		if ( self::is_poke() ) {
+			remove_action( 'init', 'wp_cron' );
+		}
+	}
+
+	/**
+	 * Whether this request looks like a poke, before WordPress parsed it:
+	 * its path ends in the REST prefix and the poke's route (also below a
+	 * folder, or after index.php), or its rest_route parameter is the
+	 * poke's route, as WordPress routes them: decoded, without a trailing
+	 * slash and in any case.
+	 *
+	 * @return bool
+	 */
+	private static function is_poke(): bool {
+		$route = strtolower( self::REST_NAMESPACE . self::REST_ROUTE );
+		// phpcs:ignore WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Only compared with the poke's route: nothing is stored, printed or changed.
+		$asked = isset( $_GET['rest_route'] ) && is_string( $_GET['rest_route'] ) ? wp_unslash( $_GET['rest_route'] ) : '';
+		if ( '' !== $asked && strtolower( trim( rawurldecode( $asked ), '/' ) ) === $route ) {
+			return true;
+		}
+		// phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Only compared with the poke's route: nothing is stored, printed or changed.
+		$uri = isset( $_SERVER['REQUEST_URI'] ) && is_string( $_SERVER['REQUEST_URI'] ) ? wp_unslash( $_SERVER['REQUEST_URI'] ) : '';
+		if ( '' === $uri ) {
+			return false;
+		}
+		$path = wp_parse_url( $uri, PHP_URL_PATH );
+		if ( ! is_string( $path ) || '' === $path ) {
+			return false;
+		}
+		$path = strtolower( untrailingslashit( rawurldecode( $path ) ) );
+		$tail = '/' . strtolower( trim( rest_get_url_prefix(), '/' ) ) . '/' . $route;
+
+		return substr( $path, -strlen( $tail ) ) === $tail;
 	}
 
 	/**
@@ -198,11 +262,16 @@ class Controller {
 
 	/**
 	 * A poke: schedule a pull, start the queue runner so it runs now, and
-	 * answer at once. The poke itself carries no job.
+	 * answer at once, without a WP-Cron run (no_cron_in_poke()). The poke
+	 * itself carries no job.
 	 *
 	 * @return \WP_REST_Response
 	 */
 	public static function handle_poke(): \WP_REST_Response {
+		// No WP-Cron run from this request, for a poke no_cron_in_poke() did
+		// not recognise: since WordPress 6.9 the spawn waits for shutdown.
+		remove_action( 'shutdown', '_wp_cron' );
+
 		// A copy of the site, or the site at a new address: Scanfully Manage
 		// is paused until the site's admin decides.
 		if ( Connect\Address::moved() ) {

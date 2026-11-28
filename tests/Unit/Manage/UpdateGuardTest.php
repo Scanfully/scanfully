@@ -88,8 +88,13 @@ final class UpdateGuardTest extends TestCase {
 		mkdir( $this->tmp . '/mu', 0777, true );
 		foreach ( [ WP_PLUGIN_DIR, WP_CONTENT_DIR . '/upgrade-temp-backup/plugins', WP_CONTENT_DIR . '/upgrade' ] as $dir ) {
 			if ( ! is_dir( $dir ) ) {
+				// The first folder made, so the folders made above it go too.
+				$top = $dir;
+				while ( ! is_dir( dirname( $top ) ) ) {
+					$top = dirname( $top );
+				}
 				mkdir( $dir, 0777, true );
-				$this->made[] = $dir;
+				$this->made[] = $top;
 			}
 		}
 		UpdateGuard::$dir         = $this->tmp . '/mu';

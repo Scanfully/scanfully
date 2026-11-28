@@ -6,7 +6,8 @@
  * API tokens (and on a multisite network the network connection's), unless
  * this is a copy of the site, then removes everything the plugin stored:
  * options and transients (including the API tokens and the WooCheckout probe
- * secret), Scanfully's Action Scheduler jobs and the WooCheckout probe user.
+ * secret), Scanfully's Action Scheduler jobs, the WooCheckout probe user, and
+ * the encrypted backups of plugins and themes with their key.
  *
  * The plugin itself is not loaded during uninstall, so this file only uses
  * WordPress functions and literal names instead of the plugin's classes.
@@ -346,10 +347,66 @@ function scanfully_uninstall_network_connection(): void {
 	}
 }
 
+/**
+ * Delete the network options Scanfully Manage keeps outside the connection:
+ * the temporary copies a plugin or theme rollback noted for clean-up (as
+ * Manage\Rollbacks::PENDING_OPTION), and the results of the plugin file
+ * checks (as Health\PluginChecksums::OPTION). On a single site they are
+ * options like any other and go with them.
+ *
+ * @return void
+ */
+function scanfully_uninstall_network_options(): void {
+	delete_site_option( 'scanfully_manage_rollback_backups' );
+	delete_site_option( 'scanfully_plugin_checksums' );
+}
+
+/**
+ * Remove the encrypted backups of plugins and themes Scanfully Manage kept
+ * (as Manage\Backups::remove_all()): the folder wp-content/scanfully-backups
+ * with everything in it, and the site options of the index and the key. On a
+ * multisite network they are the network's, so this runs once.
+ *
+ * @return void
+ */
+function scanfully_uninstall_backups(): void {
+	delete_site_option( 'scanfully_manage_backups' );
+	delete_site_option( 'scanfully_manage_backup_key' );
+	if ( defined( 'WP_CONTENT_DIR' ) ) {
+		scanfully_uninstall_remove_tree( rtrim( (string) WP_CONTENT_DIR, '/\\' ) . '/scanfully-backups' );
+	}
+}
+
+/**
+ * Remove a file, or a folder with everything in it, never following a link.
+ *
+ * @param string $path The path.
+ *
+ * @return void
+ */
+function scanfully_uninstall_remove_tree( string $path ): void {
+	if ( is_link( $path ) || is_file( $path ) ) {
+		wp_delete_file( $path );
+		return;
+	}
+	if ( ! is_dir( $path ) ) {
+		return;
+	}
+	$names = @scandir( $path ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- It may be unreadable.
+	foreach ( is_array( $names ) ? $names : [] as $name ) {
+		if ( '.' !== $name && '..' !== $name ) {
+			scanfully_uninstall_remove_tree( $path . '/' . $name );
+		}
+	}
+	@rmdir( $path ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged, WordPress.WP.AlternativeFunctions.file_system_operations_rmdir -- The plugin's own folder, written by PHP itself; WordPress's filesystem is not loaded during uninstall.
+}
+
 scanfully_uninstall_mu_plugin();
+scanfully_uninstall_backups();
 
 if ( is_multisite() ) {
 	scanfully_uninstall_network_connection();
+	scanfully_uninstall_network_options();
 
 	foreach ( get_sites(
 		[

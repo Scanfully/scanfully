@@ -43,10 +43,12 @@ final class RunnerTest extends TestCase {
 		Functions\when( 'wp_parse_url' )->alias( 'parse_url' );
 		Functions\when( 'is_multisite' )->justReturn( false );
 		Functions\when( 'wp_json_encode' )->alias( 'json_encode' );
+		$GLOBALS['wp_version'] = '7.1.3';
 	}
 
 	protected function tearDown(): void {
 		Inventory::$source = null;
+		unset( $GLOBALS['wp_version'] );
 		parent::tearDown();
 	}
 
@@ -102,11 +104,48 @@ final class RunnerTest extends TestCase {
 	}
 
 	public function test_the_actions_are_listed_for_the_capabilities_report(): void {
-		$this->assertSame( [ 'ping', 'update_plugin', 'update_theme', 'update_core', 'update_translations', 'install_plugin', 'install_theme', 'install_plugin_upload', 'install_theme_upload', 'activate_plugin', 'deactivate_plugin', 'switch_theme', 'delete_plugin', 'delete_theme' ], Runner::actions( true ) );
+		$this->assertSame( [ 'ping', 'update_plugin', 'update_theme', 'update_core', 'update_translations', 'install_plugin', 'install_theme', 'install_plugin_upload', 'install_theme_upload', 'activate_plugin', 'deactivate_plugin', 'switch_theme', 'delete_plugin', 'delete_theme', 'rollback_plugin', 'rollback_theme' ], Runner::actions( true ) );
 		$this->assertSame( [ 'ping', 'activate_plugin', 'deactivate_plugin', 'switch_theme' ], Runner::actions( false ), 'where WordPress cannot change files, only what needs no files' );
 		$this->assertTrue( Runner::knows( 'update_translations' ) );
 		$this->assertTrue( Runner::knows( 'ping' ) );
 		$this->assertFalse( Runner::knows( 'reboot' ) );
+	}
+
+	public function test_rollbacks_are_offered_only_from_wordpress_6_3(): void {
+		$GLOBALS['wp_version'] = '6.3';
+		$this->assertContains( 'rollback_plugin', Runner::actions( true ) );
+		$this->assertContains( 'rollback_theme', Runner::actions( true ) );
+		$this->assertNotContains( 'rollback_plugin', Runner::actions( false ), 'a rollback changes files' );
+
+		$GLOBALS['wp_version'] = '6.2.2';
+		$this->assertNotContains( 'rollback_plugin', Runner::actions( true ), 'WordPress keeps no temporary backup before 6.3' );
+		$this->assertNotContains( 'rollback_theme', Runner::actions( true ) );
+		$this->assertContains( 'update_plugin', Runner::actions( true ) );
+		$this->assertTrue( Runner::knows( 'rollback_plugin' ), 'the plugin knows the action' );
+
+		unset( $GLOBALS['wp_version'] );
+		$this->assertNotContains( 'rollback_plugin', Runner::actions( true ), 'not when the version is unknown' );
+	}
+
+	public function test_a_rollback_on_an_older_wordpress_is_not_supported_and_runs_nothing(): void {
+		$GLOBALS['wp_version'] = '6.2.2';
+
+		$result = $this->run_job(
+			[
+				'id'     => 'a1a1a1a1-1111-4111-8111-111111111111',
+				'action' => 'rollback_plugin',
+				'params' => [
+					'slug'     => 'classic-editor',
+					'version'  => '1.6.7',
+					'expected' => '1.7.0',
+					'source'   => 'wordpress.org',
+				],
+			]
+		);
+
+		$this->assertSame( 'failed', $result['state'] );
+		$this->assertSame( 'not_supported', $result['error']['class'] );
+		$this->assertSame( 'The action "rollback_plugin" needs WordPress 6.3 or later; the site runs WordPress 6.2.2.', $result['error']['message'] );
 	}
 
 	public function test_a_failure_keeps_its_class_and_a_long_message_is_cut(): void {
@@ -260,7 +299,7 @@ final class RunnerTest extends TestCase {
 				$refused = Runner::run( [ 'action' => 'activate_plugin' ], $beat, fn(): int => $this->now, $registry );
 				$this->assertSame( 'multisite_refused', $refused['error']['class'], 'activating acts per site of the network' );
 				$this->assertSame( 'succeeded', Runner::run( [ 'action' => 'delete_plugin' ], $beat, fn(): int => $this->now, $registry )['state'] );
-				$this->assertSame( [ 'ping', 'update_plugin', 'update_theme', 'update_core', 'update_translations', 'install_plugin', 'install_theme', 'install_plugin_upload', 'install_theme_upload', 'delete_plugin', 'delete_theme' ], Runner::actions( true ) );
+				$this->assertSame( [ 'ping', 'update_plugin', 'update_theme', 'update_core', 'update_translations', 'install_plugin', 'install_theme', 'install_plugin_upload', 'install_theme_upload', 'delete_plugin', 'delete_theme', 'rollback_plugin', 'rollback_theme' ], Runner::actions( true ) );
 			}
 		);
 		$this->assertSame( [ 'delete_plugin' ], $ran );
@@ -374,6 +413,26 @@ final class RunnerTest extends TestCase {
 		$this->assertSame( [ 'e1e1e1e1-1111-4111-8111-111111111111' ], $fields['activity_event_ids'] );
 	}
 
+	public function test_the_backup_field_is_kept_when_a_result_is_cut_to_size(): void {
+		$result = [
+			'previous_version' => '1.0.0',
+			'new_version'      => '1.1.0',
+			'backup'           => [
+				'kept'    => true,
+				'version' => '1.0.0',
+				'size'    => 1234,
+				'until'   => '2026-12-06T10:00:00+00:00',
+			],
+			'other'            => str_repeat( 'x', Runner::MAX_RESULT_BYTES ),
+		];
+
+		$fit = Runner::fit( $result );
+
+		$this->assertSame( $result['backup'], $fit['backup'] );
+		$this->assertArrayNotHasKey( 'other', $fit );
+		$this->assertSame( $result['backup'], Runner::minimal( [ 'result' => $result ] )['result']['backup'] );
+	}
+
 	public function test_a_result_that_fits_is_left_as_it_is(): void {
 		$result = [
 			'new_version' => '2.0',
@@ -426,5 +485,51 @@ final class RunnerTest extends TestCase {
 		}
 
 		$this->assertSame( 5, $sent, 'the start and one per 5 seconds over 20 seconds' );
+	}
+
+	public function test_a_result_without_the_upgrader_keeps_its_log_with_the_run_s_lines_after_it(): void {
+		$registry = [
+			'toggle' => [
+				'run'     => static function ( array $params, callable $beat, JobRun $run ): array {
+					$run->log( 'Scanfully noted something first.' );
+					return [ 'log' => [ 'WordPress switched the plugin on.' ] ];
+				},
+				'long'    => false,
+				'network' => true,
+			],
+		];
+
+		$result = Runner::run( [ 'action' => 'toggle' ], static fn(): bool => true, fn(): int => $this->now, $registry );
+
+		$this->assertSame( [ 'WordPress switched the plugin on.', 'Scanfully noted something first.' ], $result['result']->log, 'as before' );
+	}
+
+	public function test_a_failed_result_of_the_upgrader_has_its_log_in_the_order_the_lines_came(): void {
+		$registry = [
+			'update' => [
+				'run'     => static function ( array $params, callable $beat, JobRun $run ): array {
+					$run->log( 'Scanfully kept no backup of version 1.0.0 of the plugin.' );
+					$run->upgrader_line( 'Unpacking the update…' );
+					$run->log( 'Scanfully switched the plugin on again after the update, as it was active before.' );
+					$run->upgrader_line( 'Disabling Maintenance mode…' );
+					throw new JobFailed( 'package', 'The files say another version.', [ 'log' => [ 'Unpacking the update…', 'Disabling Maintenance mode…' ] ] );
+				},
+				'long'    => true,
+				'network' => true,
+			],
+		];
+
+		$result = Runner::run( [ 'action' => 'update' ], static fn(): bool => true, fn(): int => $this->now, $registry );
+
+		$this->assertSame( 'failed', $result['state'] );
+		$this->assertSame(
+			[
+				'Scanfully kept no backup of version 1.0.0 of the plugin.',
+				'Unpacking the update…',
+				'Scanfully switched the plugin on again after the update, as it was active before.',
+				'Disabling Maintenance mode…',
+			],
+			$result['result']->log
+		);
 	}
 }
